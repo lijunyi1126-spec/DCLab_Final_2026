@@ -1,0 +1,36 @@
+# --- Vivado build outputs (all regenerable from scripts/build.tcl) ---
+build/
+build_*/
+.Xil/
+vivado_appdata_*/
+vivado_user_*/
+*.jou
+*.log
+*.pb
+*.dcp
+*.bit
+*.str
+clockInfo.txt
+usage_statistics_webtalk.*
+
+# --- Simulation outputs ---
+sim/out/
+xsim.dir/
+/rom_*.mem
+
+# --- Local backups / personal notes ---
+snapshots/
+backup_before_gate/
+personal_workflow/
+sfx_listen/
+handoff.txt
+-p/
+
+# --- Python / OS / editor ---
+__pycache__/
+*.pyc
+.vscode/
+.claude/
+Thumbs.db
+desktop.ini
+~$*

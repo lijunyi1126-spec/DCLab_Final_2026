@@ -1,0 +1,13 @@
+break
+stun
+draw
+follow
+cut_side
+corner_pot
+cushion_side
+jaw_corner_run
+jaw_corner_spin
+jaw_top_right
+jaw_mid
+mid_pot
+realistic_spin
