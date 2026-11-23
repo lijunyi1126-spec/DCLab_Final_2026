@@ -42,7 +42,7 @@ module tb_shot_flow;
   cue_controller #(.DOUBLE_CLICK_CYCLES(100), .POWER_TIMEOUT_CYCLES(10_000_000)) u_cue (
     .clk, .rst, .mouse_valid, .dx, .dy(8'sd0), .buttons(8'd0), .power_valid(g_valid), .power_mm_s(g_mm),
     .game_moving, .game_reset, .hold(1'b0), .in_hand(1'b0), .aim_bump(1'b0),
-    .box_mode, .box_engage(box_level[5]), .aim_valid(1'b0), .aim_delta(32'sd0), .aim_zero(1'b0),
+    .box_mode, .box_engage(box_level[5]), .aim_valid(1'b0), .aim_delta(32'sd0), .aim_zero(1'b0), .aim_step_cw(1'b0), .aim_step_ccw(1'b0),
     .box_ok(box_press[4]), .box_tip_set(tip_set), .box_tip_a(tip_a), .box_tip_b(tip_b),
     .shot_mm_s,
     .place_move(), .place_dx(), .place_dy(), .place_confirm(), .in_aim, .measuring, .pending_click, .psi, .hit_a, .hit_b,

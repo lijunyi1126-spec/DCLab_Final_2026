@@ -12,6 +12,8 @@
 //                          instead of needing the right button.
 // Releasing the clutch freezes the aim; the tip is then set with the direction keys (snooker_core locks
 // spin_select while the clutch is held). aim_zero sets the aim back to 0 (calibration).
+// aim_step_cw / aim_step_ccw (second five-way key, right / left): turn the aim by 90 degrees in AIM;
+// the mouse is for the fine aim.
 module cue_controller #(
   parameter int DOUBLE_CLICK_CYCLES = 12_500_000,   // 250 ms
   parameter int POWER_TIMEOUT_CYCLES = 400_000_000  // 10 s
@@ -34,6 +36,8 @@ module cue_controller #(
   input  logic aim_valid,         // turntable aim step
   input  logic signed [31:0] aim_delta,
   input  logic aim_zero,
+  input  logic aim_step_cw,       // pulse: -90 degrees of psi (clockwise seen from above)
+  input  logic aim_step_ccw,      // pulse: +90 degrees
   input  logic box_ok,            // pulse
   input  logic box_tip_set,       // pulse
   input  logic signed [17:0] box_tip_a,
@@ -199,6 +203,10 @@ module cue_controller #(
           end
           if (aim_valid && box_engage && !hold && !pending_click) begin
             psi <= psi - aim_delta;            // positive delta = clockwise = decreasing psi, as the mouse
+            aim_version <= aim_version + 16'd1;
+          end
+          if ((aim_step_cw ^ aim_step_ccw) && !hold && !pending_click) begin
+            psi <= aim_step_cw ? psi - 32'h4000_0000 : psi + 32'h4000_0000;
             aim_version <= aim_version + 16'd1;
           end
           if (box_tip_set && !hold) begin

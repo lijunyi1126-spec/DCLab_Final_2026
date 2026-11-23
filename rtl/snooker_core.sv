@@ -34,6 +34,11 @@ module snooker_core
   input  logic [7:0] box_n,
   input  logic box_mode,                // 1: box mouse turns the aim, clutch freezes it (cue_controller)
   output logic [7:0] box_level,         // debounced, 1 = held
+  // Second five-way key (Pmod JC), raw active-low: [0] up [1] down [2] left [3] right [4] MID.
+  //   Left / right turn the aim by 90 degrees; up / down / MID are for the replay (not in this version)
+  //   and only shown on the LEDs. Its SET / RST are not used (not wired).
+  input  logic [4:0] view_n,
+  output logic [4:0] view_level,
   output logic signed [7:0] spin_x,
   output logic signed [7:0] spin_y,
   output logic shot_fire,               // one-cycle pulse with the shot below
@@ -129,6 +134,10 @@ module snooker_core
   );
   logic signed [17:0] box_tip_a, box_tip_b;
   logic box_tip_set;
+  logic [4:0] view_press, view_rel;
+  btn_debounce #(.N(5), .DEBOUNCE_CYCLES(BOX_DEBOUNCE_CYCLES)) u_view_db (
+    .clk, .rst, .btn_n(view_n), .level(view_level), .press(view_press), .rel(view_rel)
+  );
 
   // Turntable aim.
   logic ps2_pkt;
@@ -163,7 +172,8 @@ module snooker_core
   cue_controller #(.DOUBLE_CLICK_CYCLES(DOUBLE_CLICK_CYCLES), .POWER_TIMEOUT_CYCLES(POWER_TIMEOUT_CYCLES)) u_cue (
     .clk, .rst, .mouse_valid, .dx(mouse_dx), .dy(mouse_dy), .buttons, .power_valid(cue_power_valid), .power_mm_s(cue_power),
     .game_moving, .game_reset, .hold(ref_turn != 2'd0), .in_hand(ref_turn == 2'd1), .aim_bump,
-    .box_mode, .box_engage, .aim_valid, .aim_delta, .aim_zero, .box_ok(box_press[4]), .box_tip_set, .box_tip_a, .box_tip_b,
+    .box_mode, .box_engage, .aim_valid, .aim_delta, .aim_zero, .box_ok(box_press[4]),
+    .aim_step_cw(view_press[3]), .aim_step_ccw(view_press[2]), .box_tip_set, .box_tip_a, .box_tip_b,
     .shot_mm_s,
     .place_move, .place_dx, .place_dy, .place_confirm, .in_aim, .measuring, .pending_click, .psi, .hit_a, .hit_b, .aim_version,
     .shot_valid, .shot(shot_cue), .replay_request, .view_top(cue_view_top)
@@ -303,13 +313,11 @@ module snooker_core
     // Ball in hand is placed from above (doc 2.2).
     .clk, .rst, .start(proj_start), .done(proj_done), .commit_tick, .view_top(view_top || ref_turn == 2'd1), .in_aim, .psi,
     .rd_ball(cam_rd_ball), .rd_x(rd0_x), .rd_y(rd0_y), .rd_active(rd0_active),
-    .c_req(c_req[1]), .c_a(c_a[1]), .c_done(c_done[1]), .c_ux, .c_uy,
+    .c_req(c_req[1]), .c_a(c_a[1]), .c_b(c_b[1]), .c_rot(c_rot[1]), .c_done(c_done[1]), .c_mag, .c_ux, .c_uy,
     .pred1, .pred2, .pred_ok(pred_valid),
     .d_top, .d_aim, .d_cx, .d_cy, .d_cos, .d_sin, .d_proj, .d_order, .d_count, .d_seg,
     .d_mx, .d_my, .d_mact, .d_mcx, .d_mcy
   );
-  assign c_rot[1] = 1'b1;
-  assign c_b[1] = '0;
 
   // ---------------- per-line setup ----------------
   logic ln_busy, ln_valid;

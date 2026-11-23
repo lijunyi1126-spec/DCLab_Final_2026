@@ -18,4 +18,5 @@ run tb_spin_select  "rtl/spin_select.sv sim/tb_spin_select.sv" TB_SPIN_SELECT
 run tb_shot_flow    "$PKG rtl/btn_debounce.sv rtl/spin_select.sv rtl/shot_gate.sv rtl/cue_controller.sv rtl/shot_report.sv sim/tb_shot_flow.sv" TB_SHOT_FLOW
 run tb_ps2_mouse    "rtl/ps2_mouse.sv sim/tb_ps2_mouse.sv" TB_PS2_MOUSE
 run tb_aim          "$PKG rtl/aim_accum.sv rtl/cue_controller.sv rtl/uart_tx.sv rtl/aim_report.sv sim/tb_aim.sv" TB_AIM
+run tb_cam_track    "$PKG rtl/rom_sync.sv rtl/mul_pipe.sv rtl/cordic_core.sv rtl/cordic_arb.sv rtl/camera_proj.sv sim/tb_cam_track.sv" TB_CAM_TRACK
 if [ $FAILED = 0 ]; then echo "ALL CUE-BOX TESTBENCHES PASSED"; else echo "SOME CUE-BOX TESTBENCHES FAILED"; exit 1; fi

@@ -7,12 +7,16 @@ module top_nexys (
   input  logic UART_TXD_IN,   // FPGA receive from the PC
   input  logic [1:0] JA,      // light gates: JA[0] = gate A (passed first), JA[1] = gate B
   // Cue box on Pmod JB, active low: [0] JB1 up [1] JB2 down [2] JB3 left [3] JB4 right
-  //   [4] JB7 OK (MID) [5] JB8 clutch [6] JB9 view (SET) [7] JB10 reset (RST)
+  //   [4] JB7 OK (MID) [5] JB8 clutch [6] JB10 view (SET) [7] JB9 reset (RST)  (6/7 swapped to match the wiring)
   input  logic [7:0] JB,
   // SW0: cue-box page on LEDs / 7-seg (on the calibration page: raw count instead of degrees)
-  // SW1: the PC UART mouse acts as the turntable mouse   SW2: turntable mouse axis Y instead of X
+  // SW1: the PC UART mouse acts as the turntable mouse   SW2: turntable mouse axis X instead of Y (default Y)
   // SW3: invert the turntable direction                  SW4: aim calibration page
-  input  logic [4:0] SW,
+  // SW5 (with SW0): LED8-15 show the second five-way key (Pmod JC) instead of the first
+  input  logic [5:0] SW,
+  // Second five-way key on Pmod JC, active low: [0] JC1 up [1] JC2 down [2] JC3 left (aim +90)
+  //   [3] JC4 right (aim -90) [4] JC7 MID. Its SET / RST are not wired; JC8-10 unused.
+  input  logic [4:0] JC,
   inout  wire  PS2_CLK,       // USB HOST port mouse, PS/2 from the PIC24
   inout  wire  PS2_DATA,
   output logic UART_RXD_OUT,
@@ -65,7 +69,8 @@ module top_nexys (
   logic shot_fire, view_top;
   logic [31:0] shot_psi;
   logic [15:0] shot_mm_s;
-  logic [4:0] sw_s1, sw_s2;
+  logic [5:0] sw_s1, sw_s2;
+  logic [4:0] view_level;
   always_ff @(posedge clk) begin
     sw_s1 <= SW;
     sw_s2 <= sw_s1;
@@ -107,9 +112,9 @@ module top_nexys (
                  .DOUBLE_CLICK_CYCLES(27_000_000), .POWER_TIMEOUT_CYCLES(1_080_000_000)) u_core (
     .clk, .rst, .pix_clk, .pix_rst, .uart_rx(UART_TXD_IN), .btn_view(BTNC && !cal), .btn_reset(BTNU && !cal),
     .gate_a(JA[0]), .gate_b(JA[1]),
-    .box_n(JB), .box_mode(sw_s2[1]), .box_level, .spin_x, .spin_y, .shot_fire, .shot_psi, .shot_mm_s,
+    .box_n(JB), .view_n(JC), .view_level, .box_mode(sw_s2[1]), .box_level, .spin_x, .spin_y, .shot_fire, .shot_psi, .shot_mm_s,
     .ps2_clk_i(PS2_CLK), .ps2_data_i(PS2_DATA), .ps2_clk_oe, .ps2_data_oe, .ps2_ok,
-    .aim_axis_y(sw_s2[2]), .aim_invert(sw_s2[3]), .aim_cal(cal), .aim_zero,
+    .aim_axis_y(!sw_s2[2]), .aim_invert(sw_s2[3]), .aim_cal(cal), .aim_zero,
     .aim_raw, .aim_ovf, .aim_gain, .aim_angle16, .gate_a_ok, .gate_b_ok, .gate_armed, .gate_running, .gate_valid, .gate_mm_s,
     .vga_r(VGA_R), .vga_g(VGA_G), .vga_b(VGA_B), .vga_hs(VGA_HS), .vga_vs(VGA_VS),
     .score(), .match(), .score_p(), .view_top, .in_aim, .measuring, .game_moving,
@@ -142,7 +147,7 @@ module top_nexys (
     .clk, .rst, .gate_a_raw(JA[0]), .gate_b_raw(JA[1]), .gate_a_ok, .gate_b_ok, .gate_armed,
     .gate_running, .gate_valid, .gate_mm_s, .measuring, .in_aim, .game_moving,
     .uart_bad(uart_bad != 0), .uart_lost(uart_lost != 0),
-    .box_page(sw_s2[0]), .box_level, .view_top, .spin_x, .spin_y,
+    .box_page(sw_s2[0]), .box_level(sw_s2[5] ? {3'b000, view_level} : box_level), .view_top, .spin_x, .spin_y,
     .cal_page(cal), .cal_raw(aim_raw), .cal_deg_x100(aim_deg_x100), .aim_ovf, .ps2_ok,
     .led(LED), .seg(SEG), .dp(DP), .an(AN)
   );

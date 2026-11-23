@@ -19,13 +19,22 @@ set_property -dict { PACKAGE_PIN G16 IOSTANDARD LVCMOS33 PULLUP true } [get_port
 set_property -dict { PACKAGE_PIN H14 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JB[3]}]
 set_property -dict { PACKAGE_PIN E16 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JB[4]}]
 set_property -dict { PACKAGE_PIN F13 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JB[5]}]
-set_property -dict { PACKAGE_PIN G13 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JB[6]}]
-set_property -dict { PACKAGE_PIN H16 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JB[7]}]
+# JB[6] (view) and JB[7] (reset) swapped 2026-11-23: on the box, the SET wire goes to JB10 and RST to JB9.
+set_property -dict { PACKAGE_PIN H16 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JB[6]}]
+set_property -dict { PACKAGE_PIN G13 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JB[7]}]
 set_property -dict { PACKAGE_PIN J15 IOSTANDARD LVCMOS33 } [get_ports {SW[0]}]
 set_property -dict { PACKAGE_PIN L16 IOSTANDARD LVCMOS33 } [get_ports {SW[1]}]
 set_property -dict { PACKAGE_PIN M13 IOSTANDARD LVCMOS33 } [get_ports {SW[2]}]
 set_property -dict { PACKAGE_PIN R15 IOSTANDARD LVCMOS33 } [get_ports {SW[3]}]
 set_property -dict { PACKAGE_PIN R17 IOSTANDARD LVCMOS33 } [get_ports {SW[4]}]
+set_property -dict { PACKAGE_PIN T18 IOSTANDARD LVCMOS33 } [get_ports {SW[5]}]
+
+# Second five-way key on Pmod JC (Master XDC: JC1 K1, JC2 F6, JC3 J2, JC4 G6, JC7 E7); its SET / RST are not wired
+set_property -dict { PACKAGE_PIN K1  IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JC[0]}]
+set_property -dict { PACKAGE_PIN F6  IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JC[1]}]
+set_property -dict { PACKAGE_PIN J2  IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JC[2]}]
+set_property -dict { PACKAGE_PIN G6  IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JC[3]}]
+set_property -dict { PACKAGE_PIN E7  IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JC[4]}]
 
 # Turntable mouse: USB HOST port, PS/2 from the PIC24 (Master XDC: PS2_CLK F4, PS2_DATA B2), open drain
 set_property -dict { PACKAGE_PIN F4  IOSTANDARD LVCMOS33 PULLUP true } [get_ports PS2_CLK]
@@ -85,5 +94,5 @@ set_property -dict { PACKAGE_PIN A11 IOSTANDARD LVCMOS33 } [get_ports AUD_PWM]
 set_property -dict { PACKAGE_PIN D12 IOSTANDARD LVCMOS33 } [get_ports AUD_SD]
 
 # Inputs from the board and slow outputs are asynchronous to the core clock.
-set_false_path -from [get_ports {CPU_RESETN BTNC BTNU UART_TXD_IN JA[*] JB[*] SW[*] PS2_CLK PS2_DATA}]
+set_false_path -from [get_ports {CPU_RESETN BTNC BTNU UART_TXD_IN JA[*] JB[*] JC[*] SW[*] PS2_CLK PS2_DATA}]
 set_false_path -to [get_ports {LED[*] SEG[*] DP AN[*] AUD_PWM AUD_SD UART_RXD_OUT PS2_CLK PS2_DATA}]

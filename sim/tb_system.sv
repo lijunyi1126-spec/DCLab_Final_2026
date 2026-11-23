@@ -23,7 +23,7 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
 
   snooker_core #(.UART_CLKS_PER_BIT(CPB), .DOUBLE_CLICK_CYCLES(100000), .POWER_TIMEOUT_CYCLES(50000000),
                  .ENABLE_RENDER(RENDER)) dut (
-    .clk, .rst, .pix_clk, .pix_rst(rst), .uart_rx(uart), .btn_view, .btn_reset, .gate_a(1'b1), .gate_b(1'b1), .box_n(8'hFF), .box_mode(1'b0),
+    .clk, .rst, .pix_clk, .pix_rst(rst), .uart_rx(uart), .btn_view, .btn_reset, .gate_a(1'b1), .gate_b(1'b1), .box_n(8'hFF), .view_n(5'h1F), .box_mode(1'b0),
     .ps2_clk_i(1'b1), .ps2_data_i(1'b1), .aim_axis_y(1'b0), .aim_invert(1'b0), .aim_cal(1'b0), .aim_zero(1'b0), .vga_r(r), .vga_g(g), .vga_b(b), .vga_hs(hs), .vga_vs(vs),
     .score, .view_top, .in_aim, .measuring, .game_moving, .pred_valid, .replay_request,
     .ev_valid, .ev_type, .ev_a, .ev_b, .ev_strength,

@@ -63,8 +63,10 @@ Eight active-low buttons (external pull-ups) on JB1–4 / JB7–10, checked agai
 | `JB[3]` | JB4 | H14 | RHT | tip right (right side) |
 | `JB[4]` | JB7 | E16 | MID | confirm (arm) / press again to cancel |
 | `JB[5]` | JB8 | F13 | clutch | held: turning the box turns the aim; released: aim frozen, tip keys active |
-| `JB[6]` | JB9 | G13 | SET | player view / top view |
-| `JB[7]` | JB10 | H16 | RST | restart the game |
+| `JB[6]` | JB10 | H16 | SET | player view / top view |
+| `JB[7]` | JB9 | G13 | RST | restart the game |
+
+SET and RST are on JB10 / JB9 (swapped from the original plan) to match how the box is wired.
 
 - Buttons are debounced for 20 ms.
 - Holding a direction key moves the tip continuously (every 10 ms): 0.1 ball radius/s for the first 0.4 s (a tap nudges 0.001 radius), then 0.6 radius/s. Two keys move diagonally. The tip stays inside 0.8 ball radius (the existing tip limit) and slides along that edge. The position goes straight into `shot.a` / `shot.b` (Q16 ball radii; positive a = left of the ball).
@@ -82,7 +84,7 @@ An upside-down wired USB mouse under the turntable, plugged into the board's USB
 
 | Switch / button | Function |
 |---|---|
-| `SW2` | mouse axis: off X, on Y |
+| `SW2` | mouse axis: off Y (default, matches the mounted turntable mouse), on X |
 | `SW3` | invert the direction |
 | `SW4` | aim calibration page: the turntable aims without the clutch; 7-segment shows the angle `0.00..359.99` (SW0 off) or `raw_count` (SW0 on) |
 | `BTNC` (SW4 on) | zero `raw_count`, the aim angle and `aim_ovf` (otherwise: view toggle) |
@@ -94,3 +96,21 @@ An upside-down wired USB mouse under the turntable, plugged into the board's USB
 - `AIM_GAIN`: reset value `AIM_GAIN_INIT` (`snooker_core` parameter, 122272 = 1000 DPI estimate). Set it at run time with `python tools/pc_cue.py COM5` → `gain 122273` (UART parameter 12); this is lost at power-off, so write the measured value back into `AIM_GAIN_INIT`.
 - Calibrate: SW4 on, SW0 on, align the marks, BTNC, turn exactly 5 turns clockwise (seen from above), CPR = raw_count / 5 (the number must grow when turning clockwise; otherwise SW2 / SW3). `AIM_GAIN = round(2^32 / CPR)`.
 - Testbenches: `tb_ps2_mouse` (device model), `tb_aim` (one turn for CPR 3569 / 35126 / 56202, reverse, clutch hold, overflow, gain change, axis / invert, ARMED, AIM line); all in `scripts/sim_cue_box.sh`.
+
+## Second five-way key (Pmod JC)
+
+Same wiring as the cue box (active low, external pull-ups, COM to GND), checked against the Master XDC.
+
+| Port | Pmod | Pin | Button | Function |
+|---|---|---|---|---|
+| `JC[0]` | JC1 | K1 | UP | replay: camera 1 (first person) — not in this version |
+| `JC[1]` | JC2 | F6 | DWN | replay: camera 3 (pocket the cue ball heads to) — not in this version |
+| `JC[2]` | JC3 | J2 | LET | aim +90° (counter-clockwise) |
+| `JC[3]` | JC4 | G6 | RHT | aim −90° (clockwise) |
+| `JC[4]` | JC7 | E7 | MID | skip the replay — not in this version |
+
+The second key's SET / RST are not wired and not used (JC8–JC10 free).
+
+- The 90° steps work in AIM only (not while armed or while the balls move); the fine aim from the mouse is kept.
+- `SW0` + `SW5` on: LED8–12 show the JC buttons UP, DWN, LET, RHT, MID (LED13–15 off) to check the wiring.
+- First-person view after the aim ends (armed, shot running): the camera stays where it was and turns toward the cue ball every frame; it keeps the last direction when the cue ball is within 50 mm of the camera or off the table. Testbench `tb_cam_track`.

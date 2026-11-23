@@ -1,4 +1,7 @@
-// Camera configuration and per-frame ball projection (doc 2.1, 3.4). Works on a private copy during
+// Camera configuration and per-frame ball projection (doc 2.1, 3.4).
+// First-person view while not aiming (shot running, armed, waiting): the camera stays where it was at the
+// last aim and turns toward the cue ball (CORDIC vectoring of cue - camera). It keeps the last direction
+// when the cue ball is closer than TRACK_MIN or not on the table. Works on a private copy during
 // vblank; everything is handed to the renderer at once on commit_tick, so a view change cannot tear.
 module camera_proj
   import snooker_pkg::*;
@@ -20,7 +23,10 @@ module camera_proj
   // CORDIC client
   output logic c_req,
   output logic signed [31:0] c_a,
+  output logic signed [31:0] c_b,
+  output logic c_rot,                  // 1: angle c_a to cos / sin; 0: vector (c_a, c_b) to its direction
   input  logic c_done,
+  input  logic signed [31:0] c_mag,
   input  logic signed [17:0] c_ux,
   input  logic signed [17:0] c_uy,
   // prediction lines
@@ -52,9 +58,10 @@ module camera_proj
   localparam logic signed [31:0] STICK_GAP = 32'sd3031040;    // 46.25 mm
   localparam logic signed [17:0] MINI_SCALE = 18'sd3456;      // 188 / 3569
   localparam logic [11:0] ROMB_LAST = 12'd2303;
+  localparam logic signed [31:0] TRACK_MIN = 32'sd5397000;    // 50 mm * K (CORDIC gain 1.647), Q16
 
   typedef enum logic [5:0] {
-    IDLE, ROT, AFTER_ROT, CAM0, CAM1, CAM2, CAM3, CAM4, BALL,
+    IDLE, ROT, AFTER_ROT, TRK, CAM0, CAM1, CAM2, CAM3, CAM4, BALL,
     M1, M2, F1, F2, L1, L2, R0, R1, R2, TOPV, UC, UC2, CHECK,
     Q1, Q2, Q3, SORT0, SORT1, NEXT, FINISH, FIN2
   } st_t;
@@ -126,6 +133,8 @@ module camera_proj
         k <= 4'd0;
         if (!cache_ok || cached_psi != psi) begin
           c_a <= 32'(psi);
+          c_b <= '0;
+          c_rot <= 1'b1;
           c_req <= 1'b1;
           cached_psi <= psi;
           st <= ROT;
@@ -148,9 +157,23 @@ module camera_proj
           low_c <= aim_c;
           low_s <= aim_s;
           do_mul(BACK, aim_c, CAM1);
+        end else if (!top && rd_active) begin
+          c_a <= rd_x - low_cx;            // look from the frozen camera toward the cue ball
+          c_b <= rd_y - low_cy;
+          c_rot <= 1'b0;
+          c_req <= 1'b1;
+          st <= TRK;
         end else begin
           st <= CAM3;
         end
+      end
+      TRK: if (c_done) begin
+        c_req <= 1'b0;
+        if (c_mag > TRACK_MIN) begin
+          low_c <= c_ux;
+          low_s <= c_uy;
+        end
+        st <= CAM3;
       end
       CAM1: begin
         low_cx <= cue_x - mr;
