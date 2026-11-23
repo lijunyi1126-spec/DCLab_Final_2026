@@ -1,5 +1,5 @@
 // One background sub-sample (doc 3.3): the table's top-view shape extruded 37 mm up. The sight line is walked
-// from cushion height down to the table in eight steps, and the first solid it meets decides the material.
+// from cushion height down to the table in sixteen half-steps, and the first solid it meets decides the material.
 // Arcs and circles come from small tables, so the shape costs comparators and no multiplier.
 // Stages line up with the renderer: 1 points | 2 solid tests | 3 first hit | 4 colour.
 module bg_sample
@@ -64,6 +64,18 @@ module bg_sample
     return dcy < 14'sd76 && dcx < 14'(T_RC[8'(dcy)]);
   endfunction
 
+  // A ray through a cut-out mouth must end in the dark pocket, even when its
+  // table-plane endpoint lies beyond the outer edge of the table.
+  function automatic logic near_pocket(input logic signed [13:0] x, input logic signed [13:0] y);
+    logic signed [13:0] fx, fy;
+    fx = x < 14'sd1784 ? x : 14'sd3569 - x;
+    fy = y < 14'sd889 ? y : 14'sd1778 - y;
+    return ((fx > -14'sd100 && fx < 14'sd100 &&
+             fy > -14'sd100 && fy < 14'sd100) ||
+            (abs14(x - 14'sd1784) < 14'sd110 &&
+             fy > -14'sd100 && fy < 14'sd100));
+  endfunction
+
   // Whole millimetres are enough: the nearest view is about 0.7 mm per pixel and the result is averaged.
   // Clamped, so a far point cannot wrap around into the table.
   function automatic logic signed [13:0] to_mm(input logic signed [31:0] v);
@@ -113,10 +125,24 @@ module bg_sample
 
   // ---------------- stage 2: what is solid at each point ----------------
   solid_t hit [9];
-  logic ring_2, valid_2, baulk_2, dside_2, off_table_2;
+  solid_t hit_mid [8];
+  wire [16:0] pocket_point;
+  for (genvar n = 0; n < 9; n++) begin : g_pocket_endpoint
+    assign pocket_point[n] = near_pocket(px[n], py[n]);
+  end
+  for (genvar n = 0; n < 8; n++) begin : g_pocket_midpoint
+    assign pocket_point[n + 9] = near_pocket(avg(px[n], px[n + 1]), avg(py[n], py[n + 1]));
+  end
+  logic ring_2, valid_2, baulk_2, dside_2, off_table_2, pocket_cross_2;
   (* use_dsp = "yes" *) logic signed [31:0] qa_2, qb_2;
   always_ff @(posedge clk) if (ce) begin
     for (int n = 0; n < 9; n++) hit[n] <= solid(px[n], py[n]);
+    // The far rail's 50 mm cushion can lie wholly between two of the original
+    // eight ray points. Test each interval midpoint before the lower endpoint;
+    // otherwise the ray sees the wood behind it, or even the room floor.
+    for (int n = 0; n < 8; n++)
+      hit_mid[n] <= solid(avg(px[n], px[n + 1]), avg(py[n], py[n + 1]));
+    pocket_cross_2 <= |pocket_point;
     ring_2 <= in_ring(px[0], py[0]);
     off_table_2 <= px[8] < -14'sd150 || px[8] > 14'sd3719 || py[8] < -14'sd150 || py[8] > 14'sd1928;
     valid_2 <= valid_1;
@@ -151,7 +177,11 @@ module bg_sample
       // Going down: cloth is seen through, and a side wall is whichever solid comes first.
       mat_3 <= M_HOLE;
       for (int n = 1; n <= 8 && !found; n++) begin
-        if (hit[n] == S_CUSHION || hit[n] == S_WOOD) begin
+        if (hit_mid[n - 1] == S_CUSHION || hit_mid[n - 1] == S_WOOD) begin
+          found = 1'b1;
+          depth_3 <= 3'(n - 1);
+          mat_3 <= hit_mid[n - 1] == S_CUSHION ? M_SIDE : M_LINING;
+        end else if (hit[n] == S_CUSHION || hit[n] == S_WOOD) begin
           found = 1'b1;
           depth_3 <= 3'(n - 1);
           mat_3 <= hit[n] == S_CUSHION ? M_SIDE : M_LINING;
@@ -159,7 +189,7 @@ module bg_sample
       end
       if (!found) begin
         if (hit[8] == S_CLOTH) mat_3 <= M_CLOTH;
-        else if (off_table_2) mat_3 <= M_FLOOR;
+        else if (off_table_2 && !pocket_cross_2) mat_3 <= M_FLOOR;
       end
     end
   end

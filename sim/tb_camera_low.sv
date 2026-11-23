@@ -59,8 +59,9 @@ module tb_camera_low;
     @(posedge clk);
     $display("LOW_CUE count=%0d uc=%0d vc=%0d vs=%0d r=%0d order0=%0d", d_count,
       d_proj[0].uc, d_proj[0].vc, d_proj[0].vs, d_proj[0].r, d_order[0]);
-    if (d_proj[0].vc < 0 || 16'(d_proj[0].vc) >= 16'sd12288) $fatal(1, "cue ball vertical projection off-screen");
-    if (d_proj[0].uc < 0 || 16'(d_proj[0].uc) >= 16'sd16384) $fatal(1, "cue ball horizontal projection off-screen");
+    if (^{d_proj[0].uc, d_proj[0].vc, d_proj[0].r} === 1'bx) $fatal(1, "unknown camera projection");
+    if (d_proj[0].vc < 0 || 16'(d_proj[0].vc) >= 16'sd11520) $fatal(1, "cue ball vertical projection off-screen");
+    if (d_proj[0].uc < 0 || 16'(d_proj[0].uc) >= 16'sd20480) $fatal(1, "cue ball horizontal projection off-screen");
     if (d_proj[0].r == 0 || d_count == 0) $fatal(1, "cue ball not projected");
     $display("CAMERA_LOW_PASS");
     $finish;

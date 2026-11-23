@@ -92,8 +92,8 @@ ROMB_STEP_MM = 2
 ROMB_DEPTH = 2304     # fwd range 0 .. 4606 mm
 
 
-SCREEN_W = 1024
-SCREEN_H = 768
+SCREEN_W = 1280
+SCREEN_H = 720
 
 
 def focal(fov):

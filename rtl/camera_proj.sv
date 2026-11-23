@@ -263,22 +263,22 @@ module camera_proj
         end
       end
       TOPV: begin
-        p_cur.vc <= 15'(6144 - (mraw >>> 26));
-        p_cur.vs <= 15'(6144 - (mraw >>> 26));
+        p_cur.vc <= 15'(5760 - (mraw >>> 26));
+        p_cur.vs <= 15'(5760 - (mraw >>> 26));
         do_mul(lat, S_TOP, UC);
       end
       UC: begin
-        uc_wide <= 25'(8192 + (mraw >>> 26));
+        uc_wide <= 25'(10240 + (mraw >>> 26));
         st <= CHECK;
       end
       CHECK: begin
         // Fully off-screen balls take no slot.
-        if (uc_wide < -r_wide - 25'sd256 || uc_wide > 25'sd16384 + r_wide + 25'sd256) begin
+        if (uc_wide < -r_wide - 25'sd256 || uc_wide > 25'sd20480 + r_wide + 25'sd256) begin
           st <= NEXT;
         end else begin
-          p_cur.uc <= 15'(uc_wide);
+          p_cur.uc <= 16'(uc_wide);
           p_cur.color <= BALL_COLOR[k];
-          do_mul(32'(15'(uc_wide)), 18'(15'(uc_wide)), UC2);
+          do_mul(32'(16'(uc_wide)), 18'(16'(uc_wide)), UC2);
         end
       end
       UC2: begin
@@ -287,7 +287,7 @@ module camera_proj
       end
       Q1: begin
         p_cur.r2 <= 30'(mraw);
-        p_cur.c0 <= 30'(tmp - 32'(mraw));
+        p_cur.c0 <= tmp - 32'(mraw);
         do_mul(32'({1'b0, p_cur.r}) + 32'(p_cur.r >> 2) + 32'(p_cur.r >> 3),
                18'(32'({1'b0, p_cur.r}) + 32'(p_cur.r >> 2) + 32'(p_cur.r >> 3)), Q2);
       end

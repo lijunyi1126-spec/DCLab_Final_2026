@@ -1,0 +1,126 @@
+// Tip position moved continuously with the direction keys (debounced levels).
+//   While a key is held the tip moves every TICK_CYCLES: SLOW_STEP at first (fine adjustment, and one
+//   SLOW_STEP immediately on the press, so a tap nudges it), FAST_STEP after FAST_AFTER_TICKS.
+//   Two keys at once move diagonally. The tip stays inside the circle of radius A_MAX: a move that
+//   would leave it is retried on each axis alone, then as "move this axis, pull the other one step toward
+//   the centre", so holding a key at the edge slides the tip along the circle.
+// Internal position x (right positive), y (up / follow positive) in ball radii, Q16.
+// Conversion to the existing shot interface (snooker_pkg::shot_t): positive a is the LEFT of the ball
+// and positive b the top (rtl/hud.sv), so hit_a = -x, hit_b = y. A_MAX = 0.8 radius, the same limit
+// cue_controller uses for the mouse tip.
+// spin_x / spin_y: the same position in percent of the ball radius, rounded (-80..80), for display / UART.
+module spin_select #(
+  parameter int TICK_CYCLES = 650_000,        // 10 ms at 65 MHz
+  parameter int SLOW_STEP = 66,               // 0.001 radius per tick = 0.1 radius/s
+  parameter int FAST_STEP = 393,              // 0.006 radius per tick = 0.6 radius/s
+  parameter int FAST_AFTER_TICKS = 40,        // 0.4 s
+  parameter int A_MAX_Q16 = 52429             // 0.8
+) (
+  input  logic clk,
+  input  logic rst,
+  input  logic hold_up,
+  input  logic hold_dn,
+  input  logic hold_lt,
+  input  logic hold_rt,
+  input  logic lock,                          // ignore the keys
+  input  logic clear,                         // back to the centre
+  output logic signed [7:0] spin_x,
+  output logic signed [7:0] spin_y,
+  output logic signed [17:0] hit_a,
+  output logic signed [17:0] hit_b,
+  output logic changed                        // one-cycle pulse after a move
+);
+  localparam logic signed [35:0] R2 = 36'(A_MAX_Q16) * 36'(A_MAX_Q16);
+  localparam int TW = $clog2(TICK_CYCLES + 1);
+
+  logic signed [17:0] x, y;
+  logic [TW-1:0] tcnt;
+  logic [7:0] held;                           // ticks held, saturating
+  logic any_d;
+  wire any = hold_up || hold_dn || hold_lt || hold_rt;
+  wire first = any && !any_d;                 // a key went down with none held before
+  wire tick = tcnt == 0;
+
+  // Proposed move, then the circle test on the diagonal and on each axis alone (registered stages).
+  logic signed [17:0] step;
+  logic signed [17:0] nx, ny, ix, iy;
+  // One step toward the centre, never past it.
+  function automatic logic signed [17:0] inward(input logic signed [17:0] v, input logic signed [17:0] st);
+    if (v > st) return v - st;
+    if (v < -st) return v + st;
+    return '0;
+  endfunction
+  assign ix = inward(x, step);
+  assign iy = inward(y, step);
+  always_comb begin
+    step = held < 8'(FAST_AFTER_TICKS) ? 18'sd0 + 18'(SLOW_STEP) : 18'sd0 + 18'(FAST_STEP);
+    nx = x;
+    ny = y;
+    if (hold_rt && !hold_lt) nx = x + step;
+    if (hold_lt && !hold_rt) nx = x - step;
+    if (hold_up && !hold_dn) ny = y + step;
+    if (hold_dn && !hold_up) ny = y - step;
+  end
+
+  logic go;                                   // stage 1: a move is wanted
+  logic signed [17:0] px, py, qx, qy;
+  logic signed [35:0] x2, y2, px2, py2, qx2, qy2;
+  always_ff @(posedge clk) begin
+    changed <= 1'b0;
+    go <= 1'b0;
+    if (rst || clear) begin
+      x <= '0;
+      y <= '0;
+      tcnt <= TW'(TICK_CYCLES - 1);
+      held <= '0;
+      any_d <= 1'b0;
+    end else begin
+      any_d <= any;
+      tcnt <= (tick || first) ? TW'(TICK_CYCLES - 1) : tcnt - 1'b1;
+      if (!any) held <= '0;
+      else if ((tick || first) && held != 8'hFF) held <= held + 8'd1;
+      // Stage 1: square the candidates.
+      if (any && !lock && (tick || first)) begin
+        go <= 1'b1;
+        px <= nx;
+        py <= ny;
+        qx <= ix;
+        qy <= iy;
+        px2 <= nx * nx;
+        py2 <= ny * ny;
+        qx2 <= ix * ix;
+        qy2 <= iy * iy;
+        x2 <= x * x;
+        y2 <= y * y;
+      end
+      // Stage 2: accept the diagonal, else one axis, else stay. Keys are re-checked against lock.
+      if (go && !lock) begin
+        if (px2 + py2 <= R2) begin
+          x <= px; y <= py; changed <= (px != x) || (py != y);
+        end else if (px != x && px2 + y2 <= R2) begin
+          x <= px; changed <= 1'b1;
+        end else if (py != y && x2 + py2 <= R2) begin
+          y <= py; changed <= 1'b1;
+        end else if (py != y && px == x && qx2 + py2 <= R2) begin
+          x <= qx; y <= py; changed <= 1'b1;      // up / down at the edge: slide
+        end else if (px != x && py == y && px2 + qy2 <= R2) begin
+          x <= px; y <= qy; changed <= 1'b1;      // left / right at the edge: slide
+        end
+      end
+    end
+  end
+
+  assign hit_a = -x;
+  assign hit_b = y;
+
+  // Percent of the radius, rounded half away from zero: (|v| * 100 + 2^15) >> 16.
+  function automatic logic signed [7:0] pct(input logic signed [17:0] v);
+    logic [17:0] m;
+    logic [24:0] p;
+    m = v < 0 ? 18'(-v) : 18'(v);
+    p = 25'(m) * 25'd100 + 25'd32768;
+    return v < 0 ? -8'(p[24:16]) : 8'(p[24:16]);
+  endfunction
+  assign spin_x = pct(x);
+  assign spin_y = pct(y);
+endmodule

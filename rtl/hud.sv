@@ -214,8 +214,8 @@ module hud
   end
 
   // Minimap at the upper-right, 188 x 93.
-  wire in_mini = !top && (u >= 11'd828) && (u < 11'd1016) && (v >= 11'd8) && (v < 11'd101);
-  wire mini_border = in_mini && (u == 11'd828 || u == 11'd1015 || v == 11'd8 || v == 11'd100);
+  wire in_mini = !top && (u >= 11'd1084) && (u < 11'd1272) && (v >= 11'd8) && (v < 11'd101);
+  wire mini_border = in_mini && (u == 11'd1084 || u == 11'd1271 || v == 11'd8 || v == 11'd100);
   logic mini_ball, mini_cam;
   logic [2:0] mini_color;
   always_comb begin
@@ -223,27 +223,27 @@ module hud
     mini_color = 3'd0;
     for (int n = N_BALLS - 1; n >= 0; n--) begin
       if (!top && mact[n] &&
-          (u + 11'd1 >= 11'd828 + 11'(mx[n])) && (u <= 11'd829 + 11'(mx[n])) &&
+          (u + 11'd1 >= 11'd1084 + 11'(mx[n])) && (u <= 11'd1085 + 11'(mx[n])) &&
           (v + 11'd1 >= 11'd8 + 11'(my[n])) && (v <= 11'd9 + 11'(my[n]))) begin
         mini_ball = 1'b1;
         mini_color = BALL_COLOR[n];
       end
     end
-    mini_cam = !top && (u + 11'd1 >= 11'd828 + 11'(mcx)) && (u <= 11'd829 + 11'(mcx)) &&
+    mini_cam = !top && (u + 11'd1 >= 11'd1084 + 11'(mcx)) && (u <= 11'd1085 + 11'(mcx)) &&
                (v + 11'd1 >= 11'd8 + 11'(mcy)) && (v <= 11'd9 + 11'(mcy));
   end
 
-  // Tip indicator around (56, 712), radius 28, shown while aiming.
+  // Tip indicator around (56, 664), radius 28, shown while aiming.
   wire signed [11:0] pu = 12'(u) - 12'sd56;
-  wire signed [11:0] pv = 12'(v) - 12'sd712;
-  wire near_panel = (u < 11'd88) && (v >= 11'd680) && (v < 11'd744);
+  wire signed [11:0] pv = 12'(v) - 12'sd664;
+  wire near_panel = (u < 11'd88) && (v >= 11'd632) && (v < 11'd696);
   wire signed [23:0] pu2 = 24'(pu) * 24'(pu);
   wire signed [23:0] pv2 = 24'(pv) * 24'(pv);
   // Positive a is the left of the ball, positive b the top.
   wire signed [20:0] hit_ax7 = 21'(hit_a) * 21'sd7;
   wire signed [20:0] hit_bx7 = 21'(hit_b) * 21'sd7;
   wire signed [11:0] hu = 12'sd56 - 12'(hit_ax7 >>> 14);
-  wire signed [11:0] hv = 12'sd712 - 12'(hit_bx7 >>> 14);
+  wire signed [11:0] hv = 12'sd664 - 12'(hit_bx7 >>> 14);
   wire signed [11:0] du = 12'(u) - hu;
   wire signed [11:0] dv = 12'(v) - hv;
   wire hit_dot = near_panel && du >= -11'sd2 && du <= 11'sd2 && dv >= -11'sd2 && dv <= 11'sd2;
@@ -251,8 +251,8 @@ module hud
   // On-screen cue in the low view: a fixed trapezoid under the cue ball.
   wire signed [20:0] a22 = 21'(hit_a) * 21'sd14;
   wire signed [20:0] b22 = 21'(hit_b) * 21'sd14;
-  wire signed [11:0] stick_u = 12'sd512 - 12'(a22 >>> 15);
-  wire signed [11:0] stick_v = 12'sd604 - 12'(b22 >>> 15);
+  wire signed [11:0] stick_u = 12'sd640 - 12'(a22 >>> 15);
+  wire signed [11:0] stick_v = 12'sd556 - 12'(b22 >>> 15);
   wire signed [11:0] rel_v = 12'(v) - stick_v;
   wire signed [11:0] half = 12'sd3 + (rel_v >>> 3);
   wire signed [11:0] rel_u = 12'(u) - stick_u;

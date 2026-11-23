@@ -11,6 +11,26 @@ set_property -dict { PACKAGE_PIN D4  IOSTANDARD LVCMOS33 } [get_ports UART_RXD_O
 set_property -dict { PACKAGE_PIN C17 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JA[0]}]
 set_property -dict { PACKAGE_PIN D18 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JA[1]}]
 
+# Cue box on Pmod JB (checked against Digilent Nexys-A7-100T-Master.xdc, JB1-4 and JB7-10).
+# Active low with external 10-12 kOhm pull-ups on the box; PULLUP is only so an unplugged box reads "not pressed".
+set_property -dict { PACKAGE_PIN D14 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JB[0]}]
+set_property -dict { PACKAGE_PIN F16 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JB[1]}]
+set_property -dict { PACKAGE_PIN G16 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JB[2]}]
+set_property -dict { PACKAGE_PIN H14 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JB[3]}]
+set_property -dict { PACKAGE_PIN E16 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JB[4]}]
+set_property -dict { PACKAGE_PIN F13 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JB[5]}]
+set_property -dict { PACKAGE_PIN G13 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JB[6]}]
+set_property -dict { PACKAGE_PIN H16 IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JB[7]}]
+set_property -dict { PACKAGE_PIN J15 IOSTANDARD LVCMOS33 } [get_ports {SW[0]}]
+set_property -dict { PACKAGE_PIN L16 IOSTANDARD LVCMOS33 } [get_ports {SW[1]}]
+set_property -dict { PACKAGE_PIN M13 IOSTANDARD LVCMOS33 } [get_ports {SW[2]}]
+set_property -dict { PACKAGE_PIN R15 IOSTANDARD LVCMOS33 } [get_ports {SW[3]}]
+set_property -dict { PACKAGE_PIN R17 IOSTANDARD LVCMOS33 } [get_ports {SW[4]}]
+
+# Turntable mouse: USB HOST port, PS/2 from the PIC24 (Master XDC: PS2_CLK F4, PS2_DATA B2), open drain
+set_property -dict { PACKAGE_PIN F4  IOSTANDARD LVCMOS33 PULLUP true } [get_ports PS2_CLK]
+set_property -dict { PACKAGE_PIN B2  IOSTANDARD LVCMOS33 PULLUP true } [get_ports PS2_DATA]
+
 set_property -dict { PACKAGE_PIN A3  IOSTANDARD LVCMOS33 } [get_ports {VGA_R[0]}]
 set_property -dict { PACKAGE_PIN B4  IOSTANDARD LVCMOS33 } [get_ports {VGA_R[1]}]
 set_property -dict { PACKAGE_PIN C5  IOSTANDARD LVCMOS33 } [get_ports {VGA_R[2]}]
@@ -65,5 +85,5 @@ set_property -dict { PACKAGE_PIN A11 IOSTANDARD LVCMOS33 } [get_ports AUD_PWM]
 set_property -dict { PACKAGE_PIN D12 IOSTANDARD LVCMOS33 } [get_ports AUD_SD]
 
 # Inputs from the board and slow outputs are asynchronous to the core clock.
-set_false_path -from [get_ports {CPU_RESETN BTNC BTNU UART_TXD_IN JA[*]}]
-set_false_path -to [get_ports {LED[*] SEG[*] DP AN[*] AUD_PWM AUD_SD UART_RXD_OUT}]
+set_false_path -from [get_ports {CPU_RESETN BTNC BTNU UART_TXD_IN JA[*] JB[*] SW[*] PS2_CLK PS2_DATA}]
+set_false_path -to [get_ports {LED[*] SEG[*] DP AN[*] AUD_PWM AUD_SD UART_RXD_OUT PS2_CLK PS2_DATA}]

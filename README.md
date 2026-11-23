@@ -1,6 +1,8 @@
 # FPGA Snooker (Nexys A7-100T)
 
-NTUEE DCLab final project: a snooker game written in SystemVerilog, running on a Nexys A7-100T (xc7a100tcsg324-1), with 800×600@60 VGA output and cue input sent from a PC over USB-UART.
+NTUEE DCLab final project: a snooker game written in SystemVerilog, running on a Nexys A7-100T (xc7a100tcsg324-1), with a 1280×720@60 VGA candidate and cue input sent from a PC over USB-UART.
+
+The candidate renders at 65 MHz and transfers completed lines through two BRAM buffers to a 74.25 MHz VGA clock. `build_720p/` holds implementation results; it is not a programmed release. The 11/19 builds remain preserved.
 
 ## Directory layout
 
@@ -26,13 +28,13 @@ Run everything from the project root:
 # 1. (Optional) Regenerate ROMs; the repo already includes the generated rtl/gen/
 python tools/gen_roms.py
 
-# 2. Synthesis + implementation + bitstream; output goes to build/snooker.bit
-vivado -mode batch -source scripts/build.tcl
+# 2. 720p candidate: synthesis + implementation reports/checkpoint, no bitstream
+vivado -mode batch -source scripts/build_720p.tcl
 
-# 3. Program the board over JTAG
-vivado -mode batch -nojournal -nolog -source scripts/program.tcl
+# 3. Control from the PC (UART) after programming a validated bitstream
+python tools/pc_mouse.py COM5
 
-# 4. Control from the PC (UART)
+# Or let the tool detect the board port (COM5 is preferred)
 python tools/pc_mouse.py
 ```
 
@@ -41,4 +43,54 @@ python tools/pc_mouse.py
 ```sh
 scripts/sim.sh <tb_top> "<rtl and tb files>"
 # The RTL file list is in scripts/rtl_files.txt
+
+# Cue-box testbenches (debounce, repeat, tip select, full shot flow + UART line)
+scripts/sim_cue_box.sh
+
+# Whole system, logic only (no rendering)
+scripts/sim.sh tb_system_logic "$(cat scripts/rtl_files.txt) sim/tb_system.sv sim/tb_system_logic.sv"
 ```
+
+## Cue box (Pmod JB)
+
+Eight active-low buttons (external pull-ups) on JB1–4 / JB7–10, checked against Digilent's `Nexys-A7-100T-Master.xdc`:
+
+| Port | Pmod | Pin | Button | Function |
+|---|---|---|---|---|
+| `JB[0]` | JB1 | D14 | UP | tip up (follow) |
+| `JB[1]` | JB2 | F16 | DWN | tip down (draw) |
+| `JB[2]` | JB3 | G16 | LET | tip left (left side) |
+| `JB[3]` | JB4 | H14 | RHT | tip right (right side) |
+| `JB[4]` | JB7 | E16 | MID | confirm (arm) / press again to cancel |
+| `JB[5]` | JB8 | F13 | clutch | held: turning the box turns the aim; released: aim frozen, tip keys active |
+| `JB[6]` | JB9 | G13 | SET | player view / top view |
+| `JB[7]` | JB10 | H16 | RST | restart the game |
+
+- Buttons are debounced for 20 ms.
+- Holding a direction key moves the tip continuously (every 10 ms): 0.1 ball radius/s for the first 0.4 s (a tap nudges 0.001 radius), then 0.6 radius/s. Two keys move diagonally. The tip stays inside 0.8 ball radius (the existing tip limit) and slides along that edge. The position goes straight into `shot.a` / `shot.b` (Q16 ball radii; positive a = left of the ball).
+- Flow: AIM → MID → ARMED (aim and tip locked, light gates accepted) → ball through the gates → shot → back to AIM when the balls stop. Gates are ignored in AIM.
+- Clutch held: the turntable turns the aim (first-person view follows) and the tip keys are ignored. Released: the aim is frozen and the tip is set with the direction keys. ARMED also freezes the aim.
+- `SW1` on: the PC UART mouse acts as the turntable mouse (aims while the clutch is held; press `B` in `pc_mouse.py` so it forwards motion continuously). `SW1` off: the original PC mouse controls.
+- `SW0` on: LEDs / 7-segment show the cue-box page (see `rtl/board_status.sv`): LED5 armed, LED6 clutch, LED7 view, LED8–15 buttons; display `state  spin_x  spin_y`, the tip in percent of the ball radius (−80..80, right / up positive).
+- Every shot sends `SHOT v=<mm/s> ang=<0..65535> sx=<±percent> sy=<±percent> view=<0|1>` on the board UART at 115200. `pc_mouse.py` shows and logs it (the COM port can only be opened by one program).
+- Build: `vivado -mode batch -source scripts/build_cuebox.tcl` → `build_cuebox/snooker_cuebox.bit`; set `OUT=<folder>` to build elsewhere (the continuous-tip build is `build_spin/`). No bitstream is written if timing fails.
+- `rtl/btn_repeat.sv` (auto-repeat) is no longer used by the design since the tip became continuous; it is kept with its testbench.
+
+## Turntable aim (mouse on the USB HOST port)
+
+An upside-down wired USB mouse under the turntable, plugged into the board's USB HOST port; the PIC24 turns it into PS/2 (`PS2_CLK` F4, `PS2_DATA` B2). `rtl/ps2_mouse.sv` sends `0xF4` after power-up, retries on `FE` / no answer, and again after a re-plug (`AA 00`). `rtl/aim_accum.sv` turns the selected axis into aim steps `d × AIM_GAIN` (2^32 = one turn) for `cue_controller`'s aim.
+
+| Switch / button | Function |
+|---|---|
+| `SW2` | mouse axis: off X, on Y |
+| `SW3` | invert the direction |
+| `SW4` | aim calibration page: the turntable aims without the clutch; 7-segment shows the angle `0.00..359.99` (SW0 off) or `raw_count` (SW0 on) |
+| `BTNC` (SW4 on) | zero `raw_count`, the aim angle and `aim_ovf` (otherwise: view toggle) |
+| `BTNU` (SW4 on) | send `AIM raw=<n> ang16=<0..65535> deg=<0.00..359.99> gain=<AIM_GAIN> ovf=<0|1>` (otherwise: restart) |
+| `LED10` (first page) | `aim_ovf`: a packet overflowed on the selected axis (sticky until BTNC) |
+| `LED11` (first page) | the PS/2 mouse answered `0xF4` (enabled) |
+
+- `raw_count`: selected axis after invert, overflow saturated to +255 / −256, no gain, never held.
+- `AIM_GAIN`: reset value `AIM_GAIN_INIT` (`snooker_core` parameter, 122272 = 1000 DPI estimate). Set it at run time with `python tools/pc_cue.py COM5` → `gain 122273` (UART parameter 12); this is lost at power-off, so write the measured value back into `AIM_GAIN_INIT`.
+- Calibrate: SW4 on, SW0 on, align the marks, BTNC, turn exactly 5 turns clockwise (seen from above), CPR = raw_count / 5 (the number must grow when turning clockwise; otherwise SW2 / SW3). `AIM_GAIN = round(2^32 / CPR)`.
+- Testbenches: `tb_ps2_mouse` (device model), `tb_aim` (one turn for CPR 3569 / 35126 / 56202, reverse, clutch hold, overflow, gain change, axis / invert, ARMED, AIM line); all in `scripts/sim_cue_box.sh`.

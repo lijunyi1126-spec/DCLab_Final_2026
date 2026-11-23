@@ -5,8 +5,9 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
   import snooker_pkg::*;
 
   localparam int CPB = 8;
-  logic clk = 0, rst = 1, uart = 1, btn_view = 0, btn_reset = 0;
-  always #12.5 clk = ~clk;
+  logic clk = 0, pix_clk = 0, rst = 1, uart = 1, btn_view = 0, btn_reset = 0;
+  always #7.692307692 clk = ~clk;
+  always #6.734006734 pix_clk = ~pix_clk;
 
   logic [3:0] r, g, b;
   logic hs, vs;
@@ -22,7 +23,8 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
 
   snooker_core #(.UART_CLKS_PER_BIT(CPB), .DOUBLE_CLICK_CYCLES(100000), .POWER_TIMEOUT_CYCLES(50000000),
                  .ENABLE_RENDER(RENDER)) dut (
-    .clk, .rst, .uart_rx(uart), .btn_view, .btn_reset, .gate_a(1'b1), .gate_b(1'b1), .vga_r(r), .vga_g(g), .vga_b(b), .vga_hs(hs), .vga_vs(vs),
+    .clk, .rst, .pix_clk, .pix_rst(rst), .uart_rx(uart), .btn_view, .btn_reset, .gate_a(1'b1), .gate_b(1'b1), .box_n(8'hFF), .box_mode(1'b0),
+    .ps2_clk_i(1'b1), .ps2_data_i(1'b1), .aim_axis_y(1'b0), .aim_invert(1'b0), .aim_cal(1'b0), .aim_zero(1'b0), .vga_r(r), .vga_g(g), .vga_b(b), .vga_hs(hs), .vga_vs(vs),
     .score, .view_top, .in_aim, .measuring, .game_moving, .pred_valid, .replay_request,
     .ev_valid, .ev_type, .ev_a, .ev_b, .ev_strength,
     .first_pocket_valid(fp_valid), .first_pocket_ball(fp_ball), .first_pocket_id(fp_id),
@@ -82,26 +84,43 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
     end
     path = {"sim/out/", name, ".txt"};
     fd = $fopen(path, "w");
+    // 720p positive sync: falling VS starts line 730; 20 more HS pulses
+    // complete the vertical back porch before visible line zero.
     @(negedge vs);
-    @(posedge vs);
-    // XGA: negative vsync ends at line 777. Hsync comes before the pixels of its line's successor:
-    // the pulse of line 805 leads into visible line 0, and the 28 pulses of lines 777 to 804 go by first.
-    repeat (28) @(negedge hs);
+    repeat (20) @(posedge hs);
+    repeat (260) @(posedge pix_clk);
     cnt = 0;
-    for (int line = 0; line < 768; line++) begin
-      @(negedge hs);          // start of hsync (negative polarity)
-      repeat (136 + 160 - 1) @(posedge clk);
-      for (int px = 0; px < 1024; px++) begin
-        @(posedge clk);
+    for (int line = 0; line < 720; line++) begin
+      for (int px = 0; px < 1280; px++) begin
         #1;
         $fdisplay(fd, "%h%h%h", r, g, b);
         if (^{r, g, b} === 1'bx) unknown_pixels++;
         cnt++;
+        @(posedge pix_clk);
       end
+      repeat (370) @(posedge pix_clk);
     end
     $fclose(fd);
     $display("[%0t] captured %s (%0d pixels) score=%0d gmax=%0d fmax=%0d psub=%0d overflow=%0d aim=%0b pred=%0b",
              $time, name, cnt, score, gmax, fmax, psub, overflow, in_aim, pred_valid);
+  endtask
+
+  // Coordinate-addressed capture bypasses the line-buffer timing offset.
+  task automatic capture_render(input string name);
+    int fd, cnt;
+    fd = $fopen({"sim/out/", name, ".txt"}, "w");
+    wait (dut.render_v == 0 && dut.render_h == 0);
+    cnt = 0;
+    while (cnt < 1280 * 720) begin
+      @(negedge clk);
+      if (dut.render_de) begin
+        $fdisplay(fd, "%h%h%h", dut.render_r, dut.render_g, dut.render_b);
+        if (^{dut.render_r, dut.render_g, dut.render_b} === 1'bx) unknown_pixels++;
+        cnt++;
+      end
+    end
+    $fclose(fd);
+    $display("RENDER_CAPTURE %s pixels=%0d", name, cnt);
   endtask
 
   task automatic check(input string what, input logic ok);
@@ -119,23 +138,24 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
   logic hs_q = 0, vs_q = 0;
   // The per-line setup has to be finished when the line starts.
   int late_lines = 0, setup_max = 0, setup_now = 0;
+  wire video_test_clk = RENDER ? pix_clk : clk;
   always @(posedge clk) begin
     if (dut.line_tick) setup_now = 0;
     else if (dut.ln_busy || dut.slot_busy) setup_now++;
     if (setup_now > setup_max) setup_max = setup_now;
     if (dut.line_load && (dut.ln_busy || dut.slot_busy)) late_lines++;
   end
-  always @(posedge clk) begin
+  always @(posedge video_test_clk) begin
     cyc++;
     hs_q <= hs;
     vs_q <= vs;
     if (!rst && !hs_q && hs && hs !== 1'bx) begin
-      if (last_hs >= 0 && cyc - last_hs != 1344) hs_bad++;
+      if (last_hs >= 0 && (RENDER ? cyc - last_hs != 1650 : (cyc - last_hs < 1444 || cyc - last_hs > 1445))) hs_bad++;
       last_hs = cyc;
       hs_seen++;
     end
     if (!rst && !vs_q && vs && vs !== 1'bx) begin
-      if (last_vs >= 0 && cyc - last_vs != 1083264) vs_bad++;
+      if (last_vs >= 0 && (RENDER ? cyc - last_vs != 1237500 : (cyc - last_vs < 1083333 || cyc - last_vs > 1083334))) vs_bad++;
       last_vs = cyc;
       vs_seen++;
     end
@@ -160,7 +180,7 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
     repeat (10) @(posedge clk);
     rst = 0;
     wait_frames(2);
-    capture("f1_low_aim");
+    if (!QUICK) capture("f1_low_aim");
     check("starts in aim", in_aim);
     check("prediction finished at start", pred_valid);
     $display("PRED break psub=%0d s1 %0d %0d %0d %0d %0d s2 %0d %0d %0d %0d %0d", psub,
@@ -182,8 +202,31 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
     check("first frame has no unknown pixels", unknown_pixels == 0);
     check("view switched to top", view_top);
     check("view switch leaves the game state alone", gx0 == dut.u_phys.x[0][0]);
-    capture("f2_top_aim");
+    if (!QUICK) capture("f2_top_aim");
     if (QUICK) begin
+      // Right-edge projection regression: the ball centre must retain x > 1024 px in Q4.
+      mouse(0, 0, 8'b100);
+      mouse(0, 0, 8'b000);
+      @(negedge clk);
+      force dut.u_phys.wr_en = 1;
+      force dut.u_phys.wr_bank = 0;
+      force dut.u_phys.wr_ball = 1;
+      force dut.u_phys.wr_field = 0;
+      force dut.u_phys.wr_data = 32'd1700 << 16;
+      @(negedge clk);
+      force dut.u_phys.wr_field = 1;
+      force dut.u_phys.wr_data = 32'd300 << 16;
+      @(negedge clk);
+      release dut.u_phys.wr_en;
+      release dut.u_phys.wr_bank;
+      release dut.u_phys.wr_ball;
+      release dut.u_phys.wr_field;
+      release dut.u_phys.wr_data;
+      wait_frames(3);
+      $display("EDGE_BALL_U_Q4=%0d VC_Q4=%0d R_Q4=%0d", dut.d_proj[1].uc, dut.d_proj[1].vc, dut.d_proj[1].r);
+      check("right-edge projection stays positive past 1024 px", dut.d_proj[1].uc > 16'sd16384);
+      capture_render("f_edge_right_render");
+      capture("f_edge_right_vga");
       $display("QUICK_DONE errors=%0d unknown_pixels=%0d", errors, unknown_pixels);
       $finish;
     end
@@ -396,11 +439,11 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
     send_pkt(8'd3, 8'd1, 0, 0, 0, 0);
     wait_frames(2);
     check("practice: reset returns to practice mode", !dut.match && dut.ref_turn == 2'd0 && score == 0);
-    check("hsync period is 1344 pixels on every line", hs_bad == 0 && hs_seen > 1000);
-    check("vsync period is 806 lines on every frame", vs_bad == 0 && vs_seen > 5);
-    if (RENDER) check("line setup always finishes in hblank", late_lines == 0);
+    check("hsync period matches 720p on every line", hs_bad == 0 && hs_seen > 1000);
+    check("vsync period is 750 lines per frame", vs_bad == 0 && vs_seen > 5);
+    if (RENDER) check("line setup and slots finish before line load", late_lines == 0);
     if (RENDER) check("no unknown pixels in any captured frame", unknown_pixels == 0);
-    $display("MEASURE line_setup_max=%0d of 255 late_lines=%0d", setup_max, late_lines);
+    $display("MEASURE line_setup_max=%0d late_lines=%0d", setup_max, late_lines);
     $display("VGA lines=%0d frames=%0d", hs_seen, vs_seen);
     $display("MEASURE game_cycles_max=%0d frame_cycles_max=%0d pred_substeps_last=%0d", gmax, fmax, psub);
     $display("SYSTEM_DONE errors=%0d", errors);

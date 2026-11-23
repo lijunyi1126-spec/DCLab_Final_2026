@@ -47,7 +47,9 @@ module renderer
   output logic [3:0] vga_g,
   output logic [3:0] vga_b,
   output logic vga_hs,
-  output logic vga_vs
+  output logic vga_vs,
+  output logic [10:0] out_h, out_v,
+  output logic out_de
 );
   // ---------------- stage 0: accumulators ----------------
   // One sample at the pixel centre.  Higher output resolution is preferred over 2x2 supersampling.
@@ -102,7 +104,9 @@ module renderer
         sd[n] <= sd[n] + sdd[n];
         sa[n] <= sa[n] + sda[n];
       end
-      for (int n = 0; n < K_SLOTS; n++) begin
+      // Cleared slots are not read before the next slot write. Suppress their
+      // wide adders' switching until that write makes the slot valid again.
+      for (int n = 0; n < K_SLOTS; n++) if (sv[n]) begin
         slots[n].e <= slots[n].e + 31'(slots[n].de);
         slots[n].de <= slots[n].de + 25'sd512;
         slots[n].dx <= slots[n].dx + 16'sd16;
@@ -173,8 +177,10 @@ module renderer
 
   logic [7:0] lx_q, ly_q;
   logic [3:0] noise_q;
-  rom_sync #(.DEPTH(64), .WIDTH(8), .FILE("rom_lx.mem")) u_lx (.clk, .ce, .addr(lx_addr), .q(lx_q));
-  rom_sync #(.DEPTH(64), .WIDTH(8), .FILE("rom_ly.mem")) u_ly (.clk, .ce, .addr(ly_addr), .q(ly_q));
+  // Each light table is only 512 bits; keep it in LUT ROM rather than
+  // allocating a whole block RAM primitive.
+  rom_small #(.DEPTH(64), .WIDTH(8), .FILE("rom_lx.mem")) u_lx (.clk, .ce, .addr(lx_addr), .q(lx_q));
+  rom_small #(.DEPTH(64), .WIDTH(8), .FILE("rom_ly.mem")) u_ly (.clk, .ce, .addr(ly_addr), .q(ly_q));
   rom_sync #(.DEPTH(4096), .WIDTH(4), .FILE("rom_noise.mem")) u_noise (.clk, .ce, .addr({ny_addr, nx_addr}), .q(noise_q));
 
   always_ff @(posedge clk) if (ce) begin
@@ -526,6 +532,9 @@ module renderer
   always_ff @(posedge clk) if (ce) begin
     vga_hs <= hs_d[8];
     vga_vs <= vs_d[8];
+    out_h <= u_d[8];
+    out_v <= v_d[8];
+    out_de <= de_d[8];
     if (de_d[8]) begin
       vga_r <= dith(gr, th);
       vga_g <= dith(gg, th);

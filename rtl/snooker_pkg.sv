@@ -40,11 +40,12 @@ package snooker_pkg;
 
   // Per-ball result of the frame projection.
   typedef struct packed {
-    logic signed [14:0] uc, vc, vs;    // Q4 pixels
+    logic signed [15:0] uc;            // Q4 pixels; 720p needs x through 1279
+    logic signed [14:0] vc, vs;
     logic [11:0] r, rsv;               // Q4 pixels
     logic [13:0] inv;                  // 32/r, Q8
     logic [9:0]  a_s;                  // shadow ellipse ratio, Q4
-    logic signed [29:0] c0;            // uc^2 - r^2, Q8
+    logic signed [31:0] c0;            // uc^2 - r^2, Q8 (including off-screen centres)
     logic [29:0] rs2, r2;              // squared shadow and ball radius, Q8
     logic [2:0]  color;
   } proj_t;

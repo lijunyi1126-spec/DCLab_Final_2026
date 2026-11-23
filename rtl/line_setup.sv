@@ -55,10 +55,9 @@ module line_setup
   logic signed [31:0] fc, fs, tc, acc;
   wire signed [17:0] k1 = top ? K1_TOP : K1_LOW;
 
-  // Recover the world coordinate at pixel 0 from the ray through the XGA
-  // horizontal centre (512). This must match camera_proj's 8192 Q4 centre.
-  function automatic logic signed [31:0] x512(input logic signed [31:0] v);
-    return v <<< 9;
+  // Recover pixel zero from the ray through the 720p centre (640 pixels).
+  function automatic logic signed [31:0] x640(input logic signed [31:0] v);
+    return (v <<< 9) + (v <<< 7);
   endfunction
 
   wire signed [31:0] rx = x0 - seg[si].ax;
@@ -100,8 +99,8 @@ module line_setup
           4'd2: begin dx0 <= mr; st <= BASE; end
           default: begin
             dy0 <= -mr;
-            x0 <= cam_x + fc - x512(dx0);
-            y0 <= cam_y + fs + x512(mr);
+            x0 <= cam_x + fc - x640(dx0);
+            y0 <= cam_y + fs + x640(mr);
             step <= 4'd0;
             st <= GEOM;
           end

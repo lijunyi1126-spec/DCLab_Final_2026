@@ -11,6 +11,7 @@ Commands, one per line:
   shot MM_S      send the measured cue speed in mm/s, for example: shot 2500
   view           toggle the camera
   param A VALUE  write physics parameter A (0-10, see README)
+  gain VALUE     write the turntable AIM_GAIN (parameter 12), VALUE = round(2^32 / CPR), e.g. gain 122273
   reset [MODE]   restart the game; MODE practice or match, default keeps the mode
   wait SEC       pause, for piped command lists (allow 0.3 s after click before shot)
   q              quit
@@ -81,6 +82,10 @@ def main():
             elif cmd == "param":
                 a, v = int(parts[1]), int(parts[2], 0)
                 link.send(2, [a, v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >> 24) & 0xFF])
+            elif cmd == "gain":
+                v = int(parts[1], 0)
+                link.send(2, [12, v & 0xFF, (v >> 8) & 0xFF, (v >> 16) & 0xFF, (v >> 24) & 0xFF])
+                print(f"AIM_GAIN = {v} (CPR {2**32 / v:.1f}); lost at power-off, put it in AIM_GAIN_INIT to keep it")
             elif cmd == "reset":
                 link.send(3, [{"practice": 1, "match": 2}[parts[1]] if len(parts) > 1 else 0])
             elif cmd == "turn":
