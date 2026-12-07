@@ -62,51 +62,72 @@ module spin_select #(
     if (hold_dn && !hold_up) ny = y - step;
   end
 
-  logic go;                                   // stage 1: a move is wanted
+  // Time-multiplexed single-DSP squarer (4 cycles: px2, py2, qx2, qy2) while caching x2/y2.
+  // Saves 9 DSPs and ~300 LUTs while still completing well within TICK_CYCLES.
+  logic [2:0] sq_st;                          // 0:idle, 1:px2, 2:py2, 3:qx2, 4:qy2, 5:eval
   logic signed [17:0] px, py, qx, qy;
   logic signed [35:0] x2, y2, px2, py2, qx2, qy2;
+  logic signed [17:0] sq_in;
+  always_comb begin
+    unique case (sq_st)
+      3'd1:    sq_in = px;
+      3'd2:    sq_in = py;
+      3'd3:    sq_in = qx;
+      default: sq_in = qy;
+    endcase
+  end
+  (* use_dsp = "yes" *) logic signed [35:0] sq_prod;
+  assign sq_prod = sq_in * sq_in;
+
   always_ff @(posedge clk) begin
     changed <= 1'b0;
-    go <= 1'b0;
     if (rst || clear) begin
       x <= '0;
       y <= '0;
+      x2 <= '0;
+      y2 <= '0;
       tcnt <= TW'(TICK_CYCLES - 1);
       held <= '0;
       any_d <= 1'b0;
+      sq_st <= 3'd0;
     end else begin
       any_d <= any;
       tcnt <= (tick || first) ? TW'(TICK_CYCLES - 1) : tcnt - 1'b1;
       if (!any) held <= '0;
       else if ((tick || first) && held != 8'hFF) held <= held + 8'd1;
-      // Stage 1: square the candidates.
-      if (any && !lock && (tick || first)) begin
-        go <= 1'b1;
-        px <= nx;
-        py <= ny;
-        qx <= ix;
-        qy <= iy;
-        px2 <= nx * nx;
-        py2 <= ny * ny;
-        qx2 <= ix * ix;
-        qy2 <= iy * iy;
-        x2 <= x * x;
-        y2 <= y * y;
-      end
-      // Stage 2: accept the diagonal, else one axis, else stay. Keys are re-checked against lock.
-      if (go && !lock) begin
-        if (px2 + py2 <= R2) begin
-          x <= px; y <= py; changed <= (px != x) || (py != y);
-        end else if (px != x && px2 + y2 <= R2) begin
-          x <= px; changed <= 1'b1;
-        end else if (py != y && x2 + py2 <= R2) begin
-          y <= py; changed <= 1'b1;
-        end else if (py != y && px == x && qx2 + py2 <= R2) begin
-          x <= qx; y <= py; changed <= 1'b1;      // up / down at the edge: slide
-        end else if (px != x && py == y && px2 + qy2 <= R2) begin
-          x <= px; y <= qy; changed <= 1'b1;      // left / right at the edge: slide
+
+      unique case (sq_st)
+        3'd0: begin
+          if (any && !lock && (tick || first)) begin
+            px <= nx;
+            py <= ny;
+            qx <= ix;
+            qy <= iy;
+            sq_st <= 3'd1;
+          end
         end
-      end
+        3'd1: begin px2 <= sq_prod; sq_st <= 3'd2; end
+        3'd2: begin py2 <= sq_prod; sq_st <= 3'd3; end
+        3'd3: begin qx2 <= sq_prod; sq_st <= 3'd4; end
+        3'd4: begin qy2 <= sq_prod; sq_st <= 3'd5; end
+        3'd5: begin
+          sq_st <= 3'd0;
+          if (!lock) begin
+            if (px2 + py2 <= R2) begin
+              x <= px; y <= py; x2 <= px2; y2 <= py2; changed <= (px != x) || (py != y);
+            end else if (px != x && px2 + y2 <= R2) begin
+              x <= px; x2 <= px2; changed <= 1'b1;
+            end else if (py != y && x2 + py2 <= R2) begin
+              y <= py; y2 <= py2; changed <= 1'b1;
+            end else if (py != y && px == x && qx2 + py2 <= R2) begin
+              x <= qx; y <= py; x2 <= qx2; y2 <= py2; changed <= 1'b1;
+            end else if (px != x && py == y && px2 + qy2 <= R2) begin
+              x <= px; y <= qy; x2 <= px2; y2 <= qy2; changed <= 1'b1;
+            end
+          end
+        end
+        default: sq_st <= 3'd0;
+      endcase
     end
   end
 

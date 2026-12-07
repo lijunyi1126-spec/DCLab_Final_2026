@@ -26,14 +26,14 @@ module game_ctrl
   input  logic ev_valid,
   input  ev_t  ev_type,
   input  logic ev_bank,
-  input  logic [3:0] ev_a,
-  input  logic [3:0] ev_b,
+  input  logic [4:0] ev_a,
+  input  logic [4:0] ev_b,
   input  logic [2:0] ev_info,
   input  logic signed [31:0] ev_ax,
   input  logic signed [31:0] ev_ay,
   input  logic signed [31:0] ev_bx,
   input  logic signed [31:0] ev_by,
-  output logic [3:0] rd1_ball,
+  output logic [4:0] rd1_ball,
   input  logic signed [31:0] rd1_x,
   input  logic signed [31:0] rd1_y,
   input  logic rd1_stopped,
@@ -58,7 +58,7 @@ module game_ctrl
   output seg_t pred_seg2,
   output logic [15:0] pred_version,
   output logic first_pocket_valid,
-  output logic [3:0] first_pocket_ball,
+  output logic [4:0] first_pocket_ball,
   output logic [2:0] first_pocket_id,
   // measurements
   output logic [31:0] game_cycles_max,
@@ -85,7 +85,7 @@ module game_ctrl
   cmd_t pr_cmd;
   logic [15:0] run_version, sub_count;
   logic [1:0] phase;   // 0 cue travelling, 1 target travelling, 2 finished
-  logic [3:0] tgt;
+  logic [4:0] tgt;
   logic has_seg2;
   logic signed [31:0] s1x, s1y, e1x, e1y, s2x, s2y, e2x, e2y;
   logic [31:0] game_cnt, frame_cnt;
@@ -100,7 +100,7 @@ module game_ctrl
   cmd_t f_cmd;
 
   assign game_moving = moving[0] || shot_pending || shot_active || fs == F_SHOT || fs == F_SHOT_W0 || fs == F_SHOT_W1;
-  assign rd1_ball = (phase == 2'd0) ? 4'd0 : tgt;
+  assign rd1_ball = (phase == 2'd0) ? 5'd0 : tgt;
 
   // Physics command mux: PREDICT is only allowed while the frame FSM is idle.
   always_comb begin
@@ -244,7 +244,7 @@ module game_ctrl
     // Event capture for the two segments (doc 5.2).
     if (ev_valid && ev_bank && phase != 2'd2) begin
       if (phase == 2'd0) begin
-        if (ev_type == EV_BALL && ev_a == 4'd0) begin
+        if (ev_type == EV_BALL && ev_a == 5'd0) begin
           e1x <= ev_ax;
           e1y <= ev_ay;
           s2x <= ev_bx;
@@ -252,7 +252,7 @@ module game_ctrl
           tgt <= ev_b;
           has_seg2 <= 1'b1;
           phase <= 2'd1;
-        end else if (ev_type != EV_BALL && ev_a == 4'd0) begin
+        end else if (ev_type != EV_BALL && ev_a == 5'd0) begin
           e1x <= ev_ax;
           e1y <= ev_ay;
           phase <= 2'd2;
@@ -299,8 +299,8 @@ module game_ctrl
       R_SHOT_W0: rs <= R_SHOT_W1;
       R_SHOT_W1: if (!busy) rs <= R_SUB;
       R_SUB: begin
-        if (ver_stale || !in_aim || game_moving) begin
-          rs <= R_IDLE;                         // aim moved on: drop this run, keep the old lines
+        if (!in_aim || game_moving) begin
+          rs <= R_IDLE;                         // left aim mode: drop this run
         end else if (allow_pred && !busy && fs == F_IDLE) begin
           pr_cmd_valid <= 1'b1;
           pr_cmd <= CMD_SUBSTEP;

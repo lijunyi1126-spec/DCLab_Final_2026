@@ -223,8 +223,11 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
       release dut.u_phys.wr_field;
       release dut.u_phys.wr_data;
       wait_frames(3);
-      $display("EDGE_BALL_U_Q4=%0d VC_Q4=%0d R_Q4=%0d", dut.d_proj[1].uc, dut.d_proj[1].vc, dut.d_proj[1].r);
-      check("right-edge projection stays positive past 1024 px", dut.d_proj[1].uc > 16'sd16384);
+      begin
+        automatic proj_t p1 = proj_t'(dut.u_cam.proj_ram[{dut.u_cam.proj_rd_bank, 4'd1}]);
+        $display("EDGE_BALL_U_Q4=%0d VC_Q4=%0d R_Q4=%0d", p1.uc, p1.vc, p1.r);
+        check("right-edge projection stays positive past 1024 px", p1.uc > 16'sd16384);
+      end
       capture_render("f_edge_right_render");
       capture("f_edge_right_vga");
       $display("QUICK_DONE errors=%0d unknown_pixels=%0d", errors, unknown_pixels);
@@ -253,7 +256,7 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
       mouse(-10, 7, 8'b01010);
       mouse(5, 7, 8'b01010);
       repeat (50) @(posedge clk);
-      check("aim-only mode: aim turns by the exact count", dut.u_cue.psi == psi_before + 32'd5 * 32'd1193046);
+      check("aim-only mode: aim turns by the exact count", dut.u_cue.psi == psi_before + 32'd5 * 32'd477218);
       check("aim-only mode: tip unchanged", dut.u_cue.hit_a == a0 && dut.u_cue.hit_b == b0);
       // Tip only: pushing against the limit moves nothing, and never turns the aim.
       psi_before = dut.u_cue.psi;

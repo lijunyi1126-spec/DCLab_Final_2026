@@ -10,7 +10,8 @@ module cordic_arb #(parameter int NC = 3) (
   output logic [NC-1:0] done,
   output logic signed [31:0] mag,
   output logic signed [17:0] ux,
-  output logic signed [17:0] uy
+  output logic signed [17:0] uy,
+  output logic [31:0] ang
 );
   localparam int OW = (NC > 1) ? $clog2(NC) : 1;
   logic [OW-1:0] owner;
@@ -54,6 +55,6 @@ module cordic_arb #(parameter int NC = 3) (
 
   cordic_core u_core (
     .clk, .rst, .start, .rotate(in_rot), .a(in_a), .b(in_b),
-    .busy(core_busy), .done(core_done), .mag, .ux, .uy
+    .busy(core_busy), .done(core_done), .mag, .ux, .uy, .ang
   );
 endmodule

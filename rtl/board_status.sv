@@ -192,10 +192,13 @@ module board_status (
     if (m > 8'd99) m = 8'd99;
     return {5'(m / 8'd10), 5'(m % 8'd10)};
   endfunction
-  wire [9:0] sx_d = mag2(spin_x);
-  wire [9:0] sy_d = mag2(spin_y);
+  logic signed [7:0] spin_x_r, spin_y_r;
+  wire [9:0] sx_d = mag2(spin_x_r);
+  wire [9:0] sy_d = mag2(spin_y_r);
   wire [1:0] box_st = game_moving ? 2'd2 : measuring ? 2'd1 : 2'd0;
   always_ff @(posedge clk) begin
+    spin_x_r <= spin_x;
+    spin_y_r <= spin_y;
     scan <= scan + 17'd1;
     if (rst) scan <= '0;
   end
@@ -209,10 +212,10 @@ module board_status (
       unique case (digit)
         3'd0: nib <= sy_d[4:0];
         3'd1: nib <= sy_d[9:5] == 0 ? C_BL : sy_d[9:5];
-        3'd2: nib <= spin_y < 0 ? C_DASH : C_BL;
+        3'd2: nib <= spin_y_r < 0 ? C_DASH : C_BL;
         3'd3: nib <= sx_d[4:0];
         3'd4: nib <= sx_d[9:5] == 0 ? C_BL : sx_d[9:5];
-        3'd5: nib <= spin_x < 0 ? C_DASH : C_BL;
+        3'd5: nib <= spin_x_r < 0 ? C_DASH : C_BL;
         3'd6: nib <= box_st == 2'd0 ? C_I : box_st == 2'd1 ? C_R : C_H;
         default: nib <= box_st == 2'd2 ? C_S : C_A;
       endcase

@@ -5,8 +5,9 @@ module tb_bg;
   always #5 clk = ~clk;
   logic signed [31:0] x0, y0, x1, y1;
   logic [29:0] rgb;
-  logic [1:0] cls;
-  bg_sample dut (.clk, .ce(1'b1), .valid(1'b1), .x0, .y0, .x1, .y1, .w_baulk(32'sd65536), .thr_d(32'd500), .rgb, .cls);
+  logic [2:0] cls;
+  logic [3:0] bg_depth;
+  bg_sample dut (.clk, .ce(1'b1), .valid(1'b1), .x0, .y0, .x1, .y1, .w_baulk(32'sd65536), .thr_d(32'd500), .rgb, .cls, .bg_depth);
 
   task automatic probe(input string name, input real p0x, input real p0y, input real p1x, input real p1y);
     x0 = $rtoi(p0x * 65536.0);
@@ -15,7 +16,7 @@ module tb_bg;
     y1 = $rtoi(p1y * 65536.0);
     repeat (6) @(posedge clk);
     #1;
-    $display("%-18s mat=%s depth=%0d cls=%0d rgb=%h  hits", name, dut.mat_3.name(), dut.depth_3, cls, rgb);
+    $display("%-18s mat=%s depth=%0d occ=%0d cls=%0d rgb=%h  hits", name, dut.mat_3.name(), dut.depth_3, bg_depth, cls, rgb);
     for (int n = 0; n <= 8; n++) $display("   %0d (%0d,%0d) %s", n, dut.px[n], dut.py[n], dut.hit[n].name());
   endtask
 

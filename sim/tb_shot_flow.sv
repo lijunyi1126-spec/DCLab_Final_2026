@@ -7,7 +7,7 @@ module tb_shot_flow;
   import snooker_pkg::*;
   localparam int DB = 40, TK = 10, CPB = 16;   // TK: spin_select tick
   localparam int CLK_HZ = 1_000_000;            // gate maths only: 1 ms = 1000 cycles
-  localparam logic [31:0] GAIN_PSI = 32'd1193046;
+  localparam logic [31:0] GAIN_PSI = 32'd477218;
 
   logic clk = 0, rst = 1;
   always #5 clk = ~clk;

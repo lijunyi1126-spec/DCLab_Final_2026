@@ -1,7 +1,7 @@
 """Shared constants for the FPGA snooker test version (formats follow the design doc section 1.1)."""
 import math
 
-N_BALLS = 13
+N_BALLS = 22
 Q_POS = 16        # position: mm * 2^16
 Q_VEL = 20        # velocity, w, S: (mm/substep) * 2^20
 Q_U = 16          # unit vectors and ratio coefficients
@@ -51,9 +51,9 @@ PARAMS = dict(
 )
 PARAM_NAMES = list(PARAMS)
 
-# Ball ids: 0 cue, 1-6 red, 7-12 yellow green brown blue pink black.
-BALL_VALUE = [0] + [1] * 6 + [2, 3, 4, 5, 6, 7]
-BALL_COLOR = [0] + [1] * 6 + [2, 3, 4, 5, 6, 7]
+# Ball ids: 0 cue, 1-15 red, 16-21 yellow green brown blue pink black.
+BALL_VALUE = [0] + [1] * 15 + [2, 3, 4, 5, 6, 7]
+BALL_COLOR = [0] + [1] * 15 + [2, 3, 4, 5, 6, 7]
 BAULK_X = 737.0
 D_RADIUS = 292.0
 CUE_START = (600.0, 989.0)
@@ -66,7 +66,7 @@ def initial_positions():
     row = gap * math.sqrt(3) / 2
     apex = pink_x + gap
     pos = [CUE_START]
-    for r in range(3):
+    for r in range(5):
         for k in range(r + 1):
             pos.append((apex + r * row, cy + (k - r / 2) * gap))
     pos += [
@@ -92,8 +92,8 @@ ROMB_STEP_MM = 2
 ROMB_DEPTH = 2304     # fwd range 0 .. 4606 mm
 
 
-SCREEN_W = 1280
-SCREEN_H = 720
+SCREEN_W = 1920
+SCREEN_H = 1080
 
 
 def focal(fov):

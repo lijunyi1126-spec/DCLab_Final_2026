@@ -42,6 +42,9 @@ module cue_controller #(
   input  logic box_tip_set,       // pulse
   input  logic signed [17:0] box_tip_a,
   input  logic signed [17:0] box_tip_b,
+  input  logic auto_psi_valid,    // pulse: auto-aim toward nearest ball after shot ends
+  input  logic [31:0] auto_psi,
+  output logic user_aim_act,      // pulse: player manually moved aim or clicked
   output logic place_move,
   output logic signed [7:0] place_dx,
   output logic signed [7:0] place_dy,
@@ -62,7 +65,7 @@ module cue_controller #(
   import snooker_pkg::*;
 
   localparam logic signed [17:0] GAIN_HIT = 18'sd328;     // 0.005 ball radius per count
-  localparam logic [31:0] GAIN_PSI = 32'd1193046;         // 0.1 degree per count
+  localparam logic [31:0] GAIN_PSI = 32'd477218;          // 0.04 degree per count (1/2.5 of 0.1 deg)
   localparam logic signed [17:0] A_MAX = 18'sd52429;      // 0.8
   localparam logic signed [17:0] EDGE_EXIT = 18'sd45875;  // 0.7
   localparam logic signed [35:0] A_MAX2 = 36'(A_MAX) * 36'(A_MAX);
@@ -136,6 +139,7 @@ module cue_controller #(
     replay_request <= 1'b0;
     place_move <= 1'b0;
     place_confirm <= 1'b0;
+    user_aim_act <= 1'b0;
     if (rst || game_reset) begin
       st <= AIM;
       psi <= '0;
@@ -187,11 +191,19 @@ module cue_controller #(
             pending_click <= 1'b1;
             click_cnt <= 32'(DOUBLE_CLICK_CYCLES);
           end
+          // Auto-aim to nearest ball when camera transition begins after a shot.
+          if (auto_psi_valid && !hold && !pending_click) begin
+            psi <= auto_psi;
+            aim_version <= aim_version + 16'd1;
+          end
           // Clutch: the base moves the tip and the aim only while the right button is held.
           if (s3 && !pending_click && !hold) begin
             if (rotate) begin
               psi <= psi - dpsi;
-              if (dx_r != 0) aim_version <= aim_version + 16'd1;
+              if (dx_r != 0) begin
+                aim_version <= aim_version + 16'd1;
+                user_aim_act <= 1'b1;
+              end
             end
             if (!aim_only && r2_next <= A_MAX2) begin
               if (!rotate) hit_a <= a_try;
@@ -204,10 +216,12 @@ module cue_controller #(
           if (aim_valid && box_engage && !hold && !pending_click) begin
             psi <= psi - aim_delta;            // positive delta = clockwise = decreasing psi, as the mouse
             aim_version <= aim_version + 16'd1;
+            user_aim_act <= 1'b1;
           end
           if ((aim_step_cw ^ aim_step_ccw) && !hold && !pending_click) begin
             psi <= aim_step_cw ? psi - 32'h4000_0000 : psi + 32'h4000_0000;
             aim_version <= aim_version + 16'd1;
+            user_aim_act <= 1'b1;
           end
           if (box_tip_set && !hold) begin
             hit_a <= box_tip_a;
@@ -218,6 +232,7 @@ module cue_controller #(
           if (box_ok && !hold && !pending_click) begin
             st <= MEASURE;
             pow_cnt <= 32'(POWER_TIMEOUT_CYCLES);
+            user_aim_act <= 1'b1;
           end
         end
         MEASURE: begin

@@ -7,7 +7,7 @@
 //   stay in one place; positive d (clockwise seen from above, after calibration) turns the aim clockwise.
 //   gain is a register: AIM_GAIN_INIT at reset, writable at run time (UART parameter 12).
 module aim_accum #(
-  parameter logic [31:0] AIM_GAIN_INIT = 32'd122272   // 2^32 / 35126, the 1000 DPI estimate
+  parameter logic [31:0] AIM_GAIN_INIT = 32'd48909    // 1/2.5 of 122272 (1000 DPI estimate)
 ) (
   input  logic clk,
   input  logic rst,

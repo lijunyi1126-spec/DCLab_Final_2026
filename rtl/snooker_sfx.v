@@ -3,10 +3,10 @@
 // Bit-exact with sfx_model.py (golden model). Constants come from sfx_consts.vh, which
 // sfx_model.py generates: change sounds in Python, regenerate, never hand-edit the .vh.
 //
-// Timing: one 48 kHz sample every DIV = CLK_HZ/FS clocks (65 MHz -> 1354 clocks).
-//   ph0 : all multiplier products are registered (from the current state)
-//   ph1 : all state registers update from those products (pure synchronous update)
-// So every path is register -> (one multiply) -> register, or register -> add/sat -> register.
+// Area-optimized TDM architecture: one 48 kHz sample every DIV = CLK_HZ/FS clocks
+// (65 MHz -> 1354 clocks; sim -> 64 clocks). All 29 sample multiplications are time-
+// multiplexed onto a SINGLE signed 25x18 DSP48E1 + shared 45-bit accumulator over
+// 30 cycles, with zero product buffer banks and one shared res_q saturator.
 //
 // Events (any clock, any number per sample; they accumulate and play at the next sample):
 //   hit_stb    : 1-clock pulse per ball-ball collision, with hit_vel = relative normal speed
@@ -33,6 +33,7 @@ module snooker_sfx #(
 `include "sfx_consts.vh"
 
     localparam integer DIV = (CLK_HZ + FS / 2) / FS;
+    localparam integer TDM_START = DIV - 31;
 
     // ------------------------------------------------------------ helpers
     function [15:0] usat16;               // clamp 0..65535 (input is never negative)
@@ -60,16 +61,27 @@ module snooker_sfx #(
         end
     endfunction
 
-    // ------------------------------------------------------------ sample timing
+    // ------------------------------------------------------------ sample timing & TDM sequencer
     reg [15:0] div_cnt;
-    reg        ph0, ph1;
+    reg        tdm_run;
+    reg [4:0]  step;
+    wire       ph1 = tdm_run && (step == 5'd30);
+
     always @(posedge clk) begin
         if (rst) begin
-            div_cnt <= 16'd0; ph0 <= 1'b0; ph1 <= 1'b0; sample_stb <= 1'b0;
+            div_cnt    <= 16'd0;
+            tdm_run    <= 1'b0;
+            step       <= 5'd0;
+            sample_stb <= 1'b0;
         end else begin
-            ph0        <= (div_cnt == DIV - 1);
-            div_cnt    <= (div_cnt == DIV - 1) ? 16'd0 : div_cnt + 16'd1;
-            ph1        <= ph0;
+            div_cnt <= (div_cnt == DIV - 1) ? 16'd0 : div_cnt + 16'd1;
+            if (div_cnt == TDM_START) begin
+                tdm_run <= 1'b1;
+                step    <= 5'd0;
+            end else if (tdm_run) begin
+                if (step == 5'd30) tdm_run <= 1'b0;
+                else               step    <= step + 5'd1;
+            end
             sample_stb <= ph1;
         end
     end
@@ -79,8 +91,8 @@ module snooker_sfx #(
     reg        s1_v, s2_v, s3_v;
     reg [7:0]  s1_vel, s2_vel;
     reg [15:0] s2_amp, s3_a, s3_b;
-    wire [23:0] vel_x_slope = s1_vel * AMP_SLOPE;
-    wire [23:0] amp_x_vel   = s2_amp * s2_vel;
+    (* use_dsp = "yes" *) wire [23:0] vel_x_slope = s1_vel * AMP_SLOPE;
+    (* use_dsp = "yes" *) wire [23:0] amp_x_vel   = s2_amp * s2_vel;
     always @(posedge clk) begin
         if (rst) begin
             s1_v <= 1'b0; s2_v <= 1'b0; s3_v <= 1'b0;
@@ -131,58 +143,11 @@ module snooker_sfx #(
     wire signed [15:0] n1 = lfsr[15:0];
     wire signed [15:0] n2 = lfsr[31:16];
 
-    // combinational helpers (all from current state)
+    // combinational helpers
     wire signed [16:0] renv  = (e_ra > e_rb) ? $signed({1'b0, e_ra - e_rb}) : 17'sd0;
     wire signed [27:0] l_m_h = l - h;
     wire signed [23:0] click = (l_m_h > 28'sd8388607)  ?  24'sd8388607 :
                                (l_m_h < -28'sd8388608) ?  24'sh800000 : l_m_h[23:0];
-
-    // ------------------------------------------------------------ ph0: products
-    reg        [31:0] p_ec, p_eb, p_et, p_era, p_erb;
-    reg signed [32:0] p_xc, p_xb, p_xt;
-    reg signed [37:0] p_tr;
-    reg signed [38:0] p_xr;
-    reg signed [41:0] p_a1_1, p_a2_1, p_a1_2, p_a2_2, p_a1_3, p_a2_3, p_a1_4, p_a2_4, p_a1_5, p_a2_5;
-    reg signed [37:0] p_g1, p_g2, p_g3, p_g4, p_g5;
-    reg signed [41:0] p_mc, p_mt;
-    reg signed [38:0] p_mtl, p_mr;
-
-    always @(posedge clk) begin
-        if (ph0) begin
-            p_ec   <= e_click  * K_CLICK;
-            p_eb   <= e_bright * K_CLICK;
-            p_et   <= e_thud   * K_THUD;
-            p_era  <= e_ra     * K_RA;
-            p_erb  <= e_rb     * K_RB;
-            p_xc   <= n1 * $signed({1'b0, e_click});
-            p_xb   <= n1 * $signed({1'b0, e_bright});
-            p_xt   <= n1 * $signed({1'b0, e_thud});
-            p_tr   <= r2  * renv;
-            p_xr   <= t_r * w;
-            p_a1_1 <= R1_A1 * y1;  p_a2_1 <= R1_A2 * y1p;  p_g1 <= R1_G * x_c;
-            p_a1_2 <= R2_A1 * y2;  p_a2_2 <= R2_A2 * y2p;  p_g2 <= R2_G * x_c;
-            p_a1_3 <= R3_A1 * y3;  p_a2_3 <= R3_A2 * y3p;  p_g3 <= R3_G * x_c;
-            p_a1_4 <= R4_A1 * y4;  p_a2_4 <= R4_A2 * y4p;  p_g4 <= R4_G * x_b;
-            p_a1_5 <= R5_A1 * y5;  p_a2_5 <= R5_A2 * y5p;  p_g5 <= R5_G * x_t;
-            p_mc   <= GC  * click;
-            p_mt   <= GT  * y5;
-            p_mtl  <= GTL * t2;
-            p_mr   <= GR  * x_r;
-        end
-    end
-
-    // ------------------------------------------------------------ ph1: state update
-    wire        knock2   = (knock_cnt == 16'd1);
-    wire [17:0] add_click = pend_click + (pend_pocket ? KNOCK1_AMP : 16'd0)
-                                       + (knock2      ? KNOCK2_AMP : 16'd0);
-    wire [17:0] add_thud  = (pend_pocket ? 18'd65535 : 18'd0) + (knock2 ? THUD2_AMP : 16'd0);
-    wire [17:0] add_rum   =  pend_pocket ? 18'd65535 : 18'd0;
-
-    wire [18:0] ec_sum  = p_ec[31:16]  + add_click;
-    wire [18:0] eb_sum  = p_eb[31:16]  + pend_bright;
-    wire [18:0] et_sum  = p_et[31:16]  + add_thud;
-    wire [18:0] era_sum = p_era[31:16] + add_rum;
-    wire [18:0] erb_sum = p_erb[31:16] + add_rum;
 
     wire signed [16:0] n2x   = {n2[15], n2};
     wire signed [16:0] a_abs = n2[15] ? -n2x : n2x;            // 0..32768
@@ -193,19 +158,108 @@ module snooker_sfx #(
     wire signed [21:0] t1_d  = x_t - t1;
     wire signed [21:0] t2_d  = t1 - t2;
 
-    wire signed [43:0] v1 = p_a1_1 - p_a2_1 + p_g1;
-    wire signed [43:0] v2 = p_a1_2 - p_a2_2 + p_g2;
-    wire signed [43:0] v3 = p_a1_3 - p_a2_3 + p_g3;
-    wire signed [43:0] v4 = p_a1_4 - p_a2_4 + p_g4;
-    wire signed [43:0] v5 = p_a1_5 - p_a2_5 + p_g5;
-
     wire signed [26:0] csum = y1 + y2 + y3 + y4;
     wire signed [27:0] l_d  = csum - l;
 
-    wire signed [44:0] msum = p_mc + p_mt + p_mtl + p_mr + 45'sd32768;
-    wire signed [44:0] msh  = msum >>> 16;
+    // ------------------------------------------------------------ single shared 25x18 DSP48E1 + BRAM coef ROM
+    (* rom_style = "block" *) reg signed [17:0] coef_rom [0:31];
+    initial begin
+        coef_rom[0]  = GC;               coef_rom[1]  = GT;
+        coef_rom[2]  = GTL;              coef_rom[3]  = GR;
+        coef_rom[4]  = R1_A1;            coef_rom[5]  = R1_A2;
+        coef_rom[6]  = R1_G;             coef_rom[7]  = R2_A1;
+        coef_rom[8]  = R2_A2;            coef_rom[9]  = R2_G;
+        coef_rom[10] = R3_A1;            coef_rom[11] = R3_A2;
+        coef_rom[12] = R3_G;             coef_rom[13] = R4_A1;
+        coef_rom[14] = R4_A2;            coef_rom[15] = R4_G;
+        coef_rom[16] = R5_A1;            coef_rom[17] = R5_A2;
+        coef_rom[18] = R5_G;             coef_rom[19] = 18'sd0;
+        coef_rom[20] = 18'sd0;           coef_rom[21] = 18'sd0;
+        coef_rom[22] = 18'sd0;           coef_rom[23] = 18'sd0;
+        coef_rom[24] = {2'b00, K_CLICK}; coef_rom[25] = {2'b00, K_CLICK};
+        coef_rom[26] = {2'b00, K_THUD};  coef_rom[27] = {2'b00, K_RA};
+        coef_rom[28] = {2'b00, K_RB};    coef_rom[29] = 18'sd0;
+        coef_rom[30] = 18'sd0;           coef_rom[31] = 18'sd0;
+    end
+    wire [4:0] coef_addr = (div_cnt == TDM_START) ? 5'd0 : (step + 5'd1);
+    reg signed [17:0] coef_q;
+    always @(posedge clk) coef_q <= coef_rom[coef_addr];
+
+    reg  signed [24:0] mul_a;
+    reg  signed [17:0] mul_b;
+    (* use_dsp = "yes" *) reg signed [42:0] mul_p;
+
+    always @(*) begin
+        mul_a = 25'sd0;
+        case (step)
+            5'd0:  mul_a = {{1{click[23]}}, click};
+            5'd1:  mul_a = {{1{y5[23]}}, y5};
+            5'd2:  mul_a = {{4{t2[20]}}, t2};
+            5'd3:  mul_a = {{4{x_r[20]}}, x_r};
+            5'd4:  mul_a = {{1{y1[23]}}, y1};
+            5'd5:  mul_a = {{1{y1p[23]}}, y1p};
+            5'd6:  mul_a = {{5{x_c[19]}}, x_c};
+            5'd7:  mul_a = {{1{y2[23]}}, y2};
+            5'd8:  mul_a = {{1{y2p[23]}}, y2p};
+            5'd9:  mul_a = {{5{x_c[19]}}, x_c};
+            5'd10: mul_a = {{1{y3[23]}}, y3};
+            5'd11: mul_a = {{1{y3p[23]}}, y3p};
+            5'd12: mul_a = {{5{x_c[19]}}, x_c};
+            5'd13: mul_a = {{1{y4[23]}}, y4};
+            5'd14: mul_a = {{1{y4p[23]}}, y4p};
+            5'd15: mul_a = {{5{x_b[19]}}, x_b};
+            5'd16: mul_a = {{1{y5[23]}}, y5};
+            5'd17: mul_a = {{1{y5p[23]}}, y5p};
+            5'd18: mul_a = {{5{x_t[19]}}, x_t};
+            5'd19: mul_a = {{4{t_r[20]}}, t_r};
+            5'd20: mul_a = {{4{r2[20]}}, r2};
+            5'd21: mul_a = {{9{n1[15]}}, n1};
+            5'd22: mul_a = {{9{n1[15]}}, n1};
+            5'd23: mul_a = {{9{n1[15]}}, n1};
+            5'd24: mul_a = {9'd0, e_click};
+            5'd25: mul_a = {9'd0, e_bright};
+            5'd26: mul_a = {9'd0, e_thud};
+            5'd27: mul_a = {9'd0, e_ra};
+            5'd28: mul_a = {9'd0, e_rb};
+            default: mul_a = 25'sd0;
+        endcase
+        case (step)
+            5'd19: mul_b = w;
+            5'd20: mul_b = {{1{renv[16]}}, renv};
+            5'd21: mul_b = {2'b00, e_click};
+            5'd22: mul_b = {2'b00, e_bright};
+            5'd23: mul_b = {2'b00, e_thud};
+            default: mul_b = coef_q;
+        endcase
+    end
+
+    always @(posedge clk) begin
+        if (tdm_run) mul_p <= mul_a * mul_b;
+    end
+
+    // ------------------------------------------------------------ shared accumulator & saturator
+    reg signed [44:0] acc;
+    reg signed [15:0] sample_next;
+    reg        [15:0] ec_dec, eb_dec, et_dec, era_dec, erb_dec;
+
+    wire signed [44:0] acc_add = acc + {{2{mul_p[42]}}, mul_p};
+    wire signed [44:0] acc_sub = acc - {{2{mul_p[42]}}, mul_p};
+    wire signed [44:0] msh     = acc_add >>> 16;
     wire signed [15:0] out_sat = (msh > 45'sd32767)  ?  16'sd32767 :
                                  (msh < -45'sd32768) ?  16'sh8000 : msh[15:0];
+    wire signed [23:0] res_out = res_q(acc_add[43:0]);
+
+    wire        knock2    = (knock_cnt == 16'd1);
+    wire [17:0] add_click = pend_click + (pend_pocket ? KNOCK1_AMP : 16'd0)
+                                       + (knock2      ? KNOCK2_AMP : 16'd0);
+    wire [17:0] add_thud  = (pend_pocket ? 18'd65535 : 18'd0) + (knock2 ? THUD2_AMP : 16'd0);
+    wire [17:0] add_rum   =  pend_pocket ? 18'd65535 : 18'd0;
+
+    wire [18:0] ec_sum  = ec_dec  + add_click;
+    wire [18:0] eb_sum  = eb_dec  + pend_bright;
+    wire [18:0] et_sum  = et_dec  + add_thud;
+    wire [18:0] era_sum = era_dec + add_rum;
+    wire [18:0] erb_sum = erb_dec + add_rum;
 
     always @(posedge clk) begin
         if (rst) begin
@@ -215,42 +269,74 @@ module snooker_sfx #(
             x_c <= 0; x_b <= 0; x_t <= 0; t1 <= 0; t2 <= 0;
             y1 <= 0; y1p <= 0; y2 <= 0; y2p <= 0; y3 <= 0; y3p <= 0;
             y4 <= 0; y4p <= 0; y5 <= 0; y5p <= 0; l <= 0; h <= 0;
-            sample <= 0;
-        end else if (ph1) begin
-            lfsr <= lfsr32(lfsr);
-
-            if (pend_pocket)          knock_cnt <= KNOCK_DELAY;
-            else if (knock_cnt != 0)  knock_cnt <= knock_cnt - 16'd1;
-
-            e_click  <= usat16(ec_sum);
-            e_bright <= usat16(eb_sum);
-            e_thud   <= usat16(et_sum);
-            e_ra     <= usat16(era_sum);
-            e_rb     <= usat16(erb_sum);
-
-            x_c <= p_xc >>> 12;
-            x_b <= p_xb >>> 12;
-            x_t <= p_xt >>> 12;
-
-            w   <= w  + (w_d  >>> 8);
-            r1  <= r1 + (r1_d >>> 2);
-            r2  <= r2 + (r2_d >>> 2);
-            t_r <= p_tr >>> 16;
-            x_r <= p_xr >>> 15;
-
-            t1  <= t1 + (t1_d >>> 3);
-            t2  <= t2 + (t2_d >>> 3);
-
-            y1 <= res_q(v1);  y1p <= y1;
-            y2 <= res_q(v2);  y2p <= y2;
-            y3 <= res_q(v3);  y3p <= y3;
-            y4 <= res_q(v4);  y4p <= y4;
-            y5 <= res_q(v5);  y5p <= y5;
-
-            l <= l + (l_d   >>> 1);
-            h <= h + (l_m_h >>> 3);
-
-            sample <= out_sat;
+            acc <= 0; sample_next <= 0; sample <= 0;
+            ec_dec <= 0; eb_dec <= 0; et_dec <= 0; era_dec <= 0; erb_dec <= 0;
+        end else if (tdm_run) begin
+            case (step)
+                // Mix: GC*click + GT*y5 + GTL*t2 + GR*x_r + 32768
+                5'd1:  acc <= 45'sd32768 + {{2{mul_p[42]}}, mul_p};
+                5'd2:  acc <= acc_add;
+                5'd3:  acc <= acc_add;
+                5'd4:  begin
+                    sample_next <= out_sat;
+                    l <= l + (l_d   >>> 1);
+                    h <= h + (l_m_h >>> 3);
+                end
+                // Resonator 1
+                5'd5:  acc <= {{2{mul_p[42]}}, mul_p};
+                5'd6:  acc <= acc_sub;
+                5'd7:  begin y1 <= res_out; y1p <= y1; end
+                // Resonator 2
+                5'd8:  acc <= {{2{mul_p[42]}}, mul_p};
+                5'd9:  acc <= acc_sub;
+                5'd10: begin y2 <= res_out; y2p <= y2; end
+                // Resonator 3
+                5'd11: acc <= {{2{mul_p[42]}}, mul_p};
+                5'd12: acc <= acc_sub;
+                5'd13: begin y3 <= res_out; y3p <= y3; end
+                // Resonator 4
+                5'd14: acc <= {{2{mul_p[42]}}, mul_p};
+                5'd15: acc <= acc_sub;
+                5'd16: begin y4 <= res_out; y4p <= y4; end
+                // Resonator 5
+                5'd17: acc <= {{2{mul_p[42]}}, mul_p};
+                5'd18: acc <= acc_sub;
+                5'd19: begin
+                    y5  <= res_out; y5p <= y5;
+                    t1  <= t1 + (t1_d >>> 3);
+                    t2  <= t2 + (t2_d >>> 3);
+                end
+                // Rumble & excitations
+                5'd20: x_r <= mul_p >>> 15;
+                5'd21: begin
+                    t_r <= mul_p >>> 16;
+                    w   <= w  + (w_d  >>> 8);
+                    r1  <= r1 + (r1_d >>> 2);
+                    r2  <= r2 + (r2_d >>> 2);
+                end
+                5'd22: x_c <= mul_p >>> 12;
+                5'd23: x_b <= mul_p >>> 12;
+                5'd24: x_t <= mul_p >>> 12;
+                // Envelope decays
+                5'd25: ec_dec  <= mul_p[31:16];
+                5'd26: eb_dec  <= mul_p[31:16];
+                5'd27: et_dec  <= mul_p[31:16];
+                5'd28: era_dec <= mul_p[31:16];
+                5'd29: erb_dec <= mul_p[31:16];
+                // Final commit (ph1)
+                5'd30: begin
+                    lfsr <= lfsr32(lfsr);
+                    if (pend_pocket)          knock_cnt <= KNOCK_DELAY;
+                    else if (knock_cnt != 0)  knock_cnt <= knock_cnt - 16'd1;
+                    e_click  <= usat16(ec_sum);
+                    e_bright <= usat16(eb_sum);
+                    e_thud   <= usat16(et_sum);
+                    e_ra     <= usat16(era_sum);
+                    e_rb     <= usat16(erb_sum);
+                    sample   <= sample_next;
+                end
+                default: ;
+            endcase
         end
     end
 

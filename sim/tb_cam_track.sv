@@ -35,7 +35,7 @@ module tb_cam_track;
   logic d_top, d_aim;
   logic signed [31:0] d_cx, d_cy;
   logic signed [17:0] d_cos, d_sin;
-  proj_t d_proj [N_BALLS];
+  proj_t proj_rd_data;
   logic [3:0] d_order [N_BALLS];
   logic [3:0] d_count;
   seg_t d_seg [4];
@@ -49,7 +49,7 @@ module tb_cam_track;
     .rd_ball, .rd_x, .rd_y, .rd_active,
     .c_req, .c_a, .c_b, .c_rot, .c_done, .c_mag, .c_ux, .c_uy,
     .pred1(pz), .pred2(pz), .pred_ok(1'b0),
-    .d_top, .d_aim, .d_cx, .d_cy, .d_cos, .d_sin, .d_proj, .d_order, .d_count, .d_seg,
+    .d_top, .d_aim, .d_cx, .d_cy, .d_cos, .d_sin, .proj_rd_addr(4'd0), .proj_rd_data, .d_order, .d_count, .d_seg,
     .d_mx, .d_my, .d_mact, .d_mcx, .d_mcy
   );
 

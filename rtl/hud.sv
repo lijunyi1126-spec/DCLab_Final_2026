@@ -19,7 +19,7 @@ module hud
   input  logic [2:0] ball_on,
   input  logic [3:0] foul_pts,
   input  logic free_ball,
-  input  logic [3:0] free_id,
+  input  logic [4:0] free_id,
   input  logic place_blocked,
   input  logic winner,
   input  logic touching,
@@ -33,7 +33,7 @@ module hud
   input  logic [7:0] mcx,
   input  logic [6:0] mcy,
   output logic on,
-  output logic [29:0] rgb
+  output logic [11:0] rgb
 );
   localparam logic [4:0] A_ = 10, B_ = 11, C_ = 12, D_ = 13, E_ = 14, F_ = 15, G_ = 16, H_ = 17, I_ = 18, K_ = 19,
     L_ = 20, N_ = 21, O_ = 22, P_ = 23, R_ = 24, S_ = 25, T_ = 26, U_ = 27, W_ = 28, Y_ = 29, GT = 30, SP = 31;
@@ -200,22 +200,44 @@ module hud
       endcase
     end
   end
-  wire [4:0] gbits = glyph(ch, tv[3:1]);
-  wire text_on = in_text && (tu[3:1] < 3'd5) && gbits[3'd4 - tu[3:1]];
+  // 4-bit sRGB palette for crisp HUD on 148.44 MHz pix_clk (0 extra gamma ROMs!)
+  localparam logic [11:0] H_BALL [8] = '{
+    12'hEED, 12'hC11, 12'hEC2, 12'h173, 12'h742, 12'h14A, 12'hF8A, 12'h112
+  };
+  localparam logic [11:0] H_HUD    = 12'hEEE;
+  localparam logic [11:0] H_MINI   = 12'h142;
+  localparam logic [11:0] H_MINIB  = 12'h999;
+  localparam logic [11:0] H_CAMDOT = 12'hFE4;
+  localparam logic [11:0] H_TIP    = 12'h47E;
 
   // Ball on swatch in cell 10 of the second row, nominated free ball in cell 18.
   wire on_box = in_row1 && turn <= 2'd1 && col == 5'd10 && tu[3:0] < 4'd12;
-  wire free_box = in_row1 && turn == 2'd0 && free_id != 4'd15 && col == 5'd18 && tu[3:0] < 4'd12;
-  logic [29:0] on_rgb;
+  wire free_box = in_row1 && turn == 2'd0 && free_id != 5'd31 && col == 5'd18 && tu[3:0] < 4'd12;
+  logic [11:0] on_rgb;
   always_comb begin
-    if (ball_on == 3'd0) on_rgb = BALL_RGB[1];
-    else if (ball_on == 3'd1) on_rgb = C_MINIB;
-    else on_rgb = BALL_RGB[ball_on];
+    if (ball_on == 3'd0) on_rgb = H_BALL[1];
+    else if (ball_on == 3'd1) on_rgb = H_MINIB;
+    else on_rgb = H_BALL[ball_on];
   end
 
-  // Minimap at the upper-right, 188 x 93.
-  wire in_mini = !top && (u >= 11'd1084) && (u < 11'd1272) && (v >= 11'd8) && (v < 11'd101);
-  wire mini_border = in_mini && (u == 11'd1084 || u == 11'd1271 || v == 11'd8 || v == 11'd100);
+  // Stage 1: register glyph selector, minimap hits, and tip offsets (3-stage pipeline for 148.5 MHz!)
+  logic [4:0] ch_1;
+  logic [2:0] tv_1, tu_1;
+  logic in_text_1;
+  logic on_box_1, free_box_1, mini_ball_1, mini_cam_1, mini_border_1, in_mini_1, hit_dot_1, near_panel_1;
+  logic [11:0] on_rgb_1;
+  logic [2:0]  mini_color_1;
+  logic signed [11:0] pu_1, pv_1;
+
+  // Stage 2: glyph bitmap & tip circle squared
+  logic text_on_2, on_box_2, free_box_2, mini_ball_2, mini_cam_2, mini_border_2, in_mini_2, hit_dot_2, near_panel_2;
+  logic [11:0] on_rgb_2;
+  logic [2:0]  mini_color_2;
+  logic signed [23:0] pu2_2, pv2_2;
+
+  // Minimap at the upper-right of 1920x1080, 188 x 93.
+  wire in_mini = !top && (u >= 11'd1724) && (u < 11'd1912) && (v >= 11'd8) && (v < 11'd101);
+  wire mini_border = in_mini && (u == 11'd1724 || u == 11'd1911 || v == 11'd8 || v == 11'd100);
   logic mini_ball, mini_cam;
   logic [2:0] mini_color;
   always_comb begin
@@ -223,57 +245,76 @@ module hud
     mini_color = 3'd0;
     for (int n = N_BALLS - 1; n >= 0; n--) begin
       if (!top && mact[n] &&
-          (u + 11'd1 >= 11'd1084 + 11'(mx[n])) && (u <= 11'd1085 + 11'(mx[n])) &&
+          (u + 11'd1 >= 11'd1724 + 11'(mx[n])) && (u <= 11'd1725 + 11'(mx[n])) &&
           (v + 11'd1 >= 11'd8 + 11'(my[n])) && (v <= 11'd9 + 11'(my[n]))) begin
         mini_ball = 1'b1;
         mini_color = BALL_COLOR[n];
       end
     end
-    mini_cam = !top && (u + 11'd1 >= 11'd1084 + 11'(mcx)) && (u <= 11'd1085 + 11'(mcx)) &&
+    mini_cam = !top && (u + 11'd1 >= 11'd1724 + 11'(mcx)) && (u <= 11'd1725 + 11'(mcx)) &&
                (v + 11'd1 >= 11'd8 + 11'(mcy)) && (v <= 11'd9 + 11'(mcy));
   end
 
-  // Tip indicator around (56, 664), radius 28, shown while aiming.
-  wire signed [11:0] pu = 12'(u) - 12'sd56;
-  wire signed [11:0] pv = 12'(v) - 12'sd664;
-  wire near_panel = (u < 11'd88) && (v >= 11'd632) && (v < 11'd696);
-  wire signed [23:0] pu2 = 24'(pu) * 24'(pu);
-  wire signed [23:0] pv2 = 24'(pv) * 24'(pv);
-  // Positive a is the left of the ball, positive b the top.
+  // Tip indicator around (60, 1020), radius 28, shown while aiming.
+  wire signed [11:0] pu = 12'(u) - 12'sd60;
+  wire signed [11:0] pv = 12'(v) - 12'sd1020;
+  wire near_panel = (u >= 11'd28) && (u < 11'd92) && (v >= 11'd988) && (v < 11'd1052);
   wire signed [20:0] hit_ax7 = 21'(hit_a) * 21'sd7;
   wire signed [20:0] hit_bx7 = 21'(hit_b) * 21'sd7;
-  wire signed [11:0] hu = 12'sd56 - 12'(hit_ax7 >>> 14);
-  wire signed [11:0] hv = 12'sd664 - 12'(hit_bx7 >>> 14);
+  wire signed [11:0] hu = 12'sd60 - 12'(hit_ax7 >>> 14);
+  wire signed [11:0] hv = 12'sd1020 - 12'(hit_bx7 >>> 14);
   wire signed [11:0] du = 12'(u) - hu;
   wire signed [11:0] dv = 12'(v) - hv;
   wire hit_dot = near_panel && du >= -11'sd2 && du <= 11'sd2 && dv >= -11'sd2 && dv <= 11'sd2;
 
-  // On-screen cue in the low view: a fixed trapezoid under the cue ball.
-  wire signed [20:0] a22 = 21'(hit_a) * 21'sd14;
-  wire signed [20:0] b22 = 21'(hit_b) * 21'sd14;
-  wire signed [11:0] stick_u = 12'sd640 - 12'(a22 >>> 15);
-  wire signed [11:0] stick_v = 12'sd556 - 12'(b22 >>> 15);
-  wire signed [11:0] rel_v = 12'(v) - stick_v;
-  wire signed [11:0] half = 12'sd3 + (rel_v >>> 3);
-  wire signed [11:0] rel_u = 12'(u) - stick_u;
-  wire stick_on = !top && aim && rel_v >= 0 && rel_u > -half && rel_u < half;
-  wire stick_tip = rel_v < 11'sd6;
-
-  wire panel_ball = near_panel && (pu2 + pv2 < 24'sd784);
+  wire [4:0] gbits_1 = glyph(ch_1, tv_1);
 
   always_ff @(posedge clk) begin
     if (ce) begin
+      // Stage 1
+      ch_1          <= ch;
+      tv_1          <= tv[3:1];
+      tu_1          <= tu[3:1];
+      in_text_1     <= in_text;
+      on_box_1      <= on_box;
+      free_box_1    <= free_box;
+      on_rgb_1      <= on_rgb;
+      mini_ball_1   <= mini_ball;
+      mini_color_1  <= mini_color;
+      mini_cam_1    <= mini_cam;
+      mini_border_1 <= mini_border;
+      in_mini_1     <= in_mini;
+      hit_dot_1     <= hit_dot;
+      near_panel_1  <= near_panel;
+      pu_1          <= pu;
+      pv_1          <= pv;
+
+      // Stage 2
+      text_on_2     <= in_text_1 && (tu_1 < 3'd5) && gbits_1[3'd4 - tu_1];
+      on_box_2      <= on_box_1;
+      free_box_2    <= free_box_1;
+      on_rgb_2      <= on_rgb_1;
+      mini_ball_2   <= mini_ball_1;
+      mini_color_2  <= mini_color_1;
+      mini_cam_2    <= mini_cam_1;
+      mini_border_2 <= mini_border_1;
+      in_mini_2     <= in_mini_1;
+      hit_dot_2     <= hit_dot_1;
+      near_panel_2  <= near_panel_1;
+      pu2_2         <= 24'(pu_1) * 24'(pu_1);
+      pv2_2         <= 24'(pv_1) * 24'(pv_1);
+
+      // Stage 3: final priority mux
       on <= 1'b1;
-      if (text_on) rgb <= C_HUD;
-      else if (on_box) rgb <= on_rgb;
-      else if (free_box) rgb <= BALL_RGB[BALL_COLOR[free_id]];
-      else if (mini_ball) rgb <= BALL_RGB[mini_color];
-      else if (mini_cam) rgb <= C_CAMDOT;
-      else if (mini_border) rgb <= C_MINIB;
-      else if (in_mini) rgb <= C_MINI;
-      else if (aim && hit_dot) rgb <= C_TIP;
-      else if (aim && panel_ball) rgb <= BALL_RGB[0];
-      else if (stick_on) rgb <= stick_tip ? C_TIP : C_STICK;
+      if (text_on_2) rgb <= H_HUD;
+      else if (on_box_2) rgb <= on_rgb_2;
+      else if (free_box_2) rgb <= H_BALL[BALL_COLOR[free_id]];
+      else if (mini_ball_2) rgb <= H_BALL[mini_color_2];
+      else if (mini_cam_2) rgb <= H_CAMDOT;
+      else if (mini_border_2) rgb <= H_MINIB;
+      else if (in_mini_2) rgb <= H_MINI;
+      else if (aim && hit_dot_2) rgb <= H_TIP;
+      else if (aim && near_panel_2 && (pu2_2 + pv2_2 < 24'sd784)) rgb <= H_BALL[0];
       else on <= 1'b0;
     end
   end

@@ -1,5 +1,6 @@
-// 65 MHz render schedule for 1280x720p60. Nine lines take exactly 13000
-// render clocks, matching nine 1650-pixel lines at 74.25 MHz.
+// 74.22 MHz dual-pixel render schedule for 1920x1080p60 (Dell P2319H native Full HD).
+// Exactly 1100 render clocks/line = 2200 VGA pixels/line at 148.44 MHz (exact 1:2 synchronous ratio!).
+// Each active clock (hc = 0..959) renders 2 horizontal pixels: 2*hc and 2*hc + 1.
 module vga_timing (
   input logic clk, rst,
   output logic ce,
@@ -10,31 +11,29 @@ module vga_timing (
   output logic line_load
 );
   logic [10:0] hc;
-  logic [3:0] frac;
-  wire long_line = frac >= 4'd5;
-  wire line_end = hc == (long_line ? 11'd1444 : 11'd1443);
+  wire line_end = (hc == 11'd1099);
   assign ce = 1'b1;
   assign h = hc;
-  assign de = hc < 11'd1280 && v < 11'd720;
-  // Logical syncs keep logic-only simulation frame pacing available.
-  assign hs = !(hc >= 11'd1280 && hc < 11'd1320);
-  assign vs = !(v >= 11'd725 && v < 11'd730);
-  assign next_v = v == 11'd749 ? 11'd0 : v + 11'd1;
-  assign line_tick = hc == 0 && (v == 11'd749 || v < 11'd719);
-  assign slot_tick = hc == 11'd1280 && (v == 11'd749 || v < 11'd719);
-  assign line_load = line_end && (v == 11'd749 || v < 11'd719);
-  assign frame_tick = hc == 0 && v == 11'd720;
-  assign commit_tick = hc == 0 && v == 11'd748;
+  assign de = hc < 11'd960 && v < 11'd1080;
+  // Logical syncs keep logic-only simulation frame pacing available (CEA-861 1080p60: +88 FP, +44 HS, +4 VFP, +5 VS).
+  assign hs = (hc >= 11'd1004 && hc < 11'd1026);
+  assign vs = (v >= 11'd1084 && v < 11'd1089);
+  assign next_v = (v == 11'd1124) ? 11'd0 : (v + 11'd1);
+  assign line_tick = (hc == 11'd0) && (v == 11'd1124 || v < 11'd1079);
+  assign slot_tick = (hc == 11'd960) && (v == 11'd1124 || v < 11'd1079);
+  assign line_load = line_end && (v == 11'd1124 || v < 11'd1079);
+  assign frame_tick = (hc == 11'd0) && (v == 11'd1080);
+  assign commit_tick = (hc == 11'd0) && (v == 11'd1123);
 
   always_ff @(posedge clk) begin
     if (rst) begin
-      hc <= 0;
-      v <= 11'd749;
-      frac <= 0;
+      hc <= 11'd0;
+      v <= 11'd1124;
     end else if (line_end) begin
-      hc <= 0;
+      hc <= 11'd0;
       v <= next_v;
-      frac <= long_line ? frac - 4'd5 : frac + 4'd4;
-    end else hc <= hc + 11'd1;
+    end else begin
+      hc <= hc + 11'd1;
+    end
   end
 endmodule

@@ -13,7 +13,7 @@ module snooker_core
   parameter int BOX_DEBOUNCE_CYCLES = CLK_HZ / 50,
   parameter int BOX_TICK_CYCLES = CLK_HZ / 100,
   parameter int PS2_INIT_MS = 500,
-  parameter logic [31:0] AIM_GAIN_INIT = 32'd122272     // 2^32 / CPR; 1000 DPI estimate until measured
+  parameter logic [31:0] AIM_GAIN_INIT = 32'd48909      // 1/2.5 of 122272 (1000 DPI estimate)
 ) (
   input  logic clk,
   input  logic rst,
@@ -75,11 +75,11 @@ module snooker_core
   output logic replay_request,          // left double click
   output logic ev_valid,                // collision events, for the audio DSP
   output ev_t  ev_type,
-  output logic [3:0] ev_a,
-  output logic [3:0] ev_b,
+  output logic [4:0] ev_a,
+  output logic [4:0] ev_b,
   output logic signed [31:0] ev_strength,
   output logic first_pocket_valid,      // for the replay camera
-  output logic [3:0] first_pocket_ball,
+  output logic [4:0] first_pocket_ball,
   output logic [2:0] first_pocket_id,
   output logic [31:0] game_cycles_max,
   output logic [31:0] frame_cycles_max,
@@ -169,11 +169,14 @@ module snooker_core
   logic [1:0] ref_turn;
   logic place_move, place_confirm, aim_bump;
   logic signed [7:0] place_dx, place_dy;
+  logic auto_psi_valid, user_aim_act;
+  logic [31:0] auto_psi;
   cue_controller #(.DOUBLE_CLICK_CYCLES(DOUBLE_CLICK_CYCLES), .POWER_TIMEOUT_CYCLES(POWER_TIMEOUT_CYCLES)) u_cue (
     .clk, .rst, .mouse_valid, .dx(mouse_dx), .dy(mouse_dy), .buttons, .power_valid(cue_power_valid), .power_mm_s(cue_power),
     .game_moving, .game_reset, .hold(ref_turn != 2'd0), .in_hand(ref_turn == 2'd1), .aim_bump,
     .box_mode, .box_engage, .aim_valid, .aim_delta, .aim_zero, .box_ok(box_press[4]),
     .aim_step_cw(view_press[3]), .aim_step_ccw(view_press[2]), .box_tip_set, .box_tip_a, .box_tip_b,
+    .auto_psi_valid, .auto_psi, .user_aim_act,
     .shot_mm_s,
     .place_move, .place_dx, .place_dy, .place_confirm, .in_aim, .measuring, .pending_click, .psi, .hit_a, .hit_b, .aim_version,
     .shot_valid, .shot(shot_cue), .replay_request, .view_top(cue_view_top)
@@ -224,14 +227,15 @@ module snooker_core
   logic signed [31:0] c_a [4], c_b [4];
   logic signed [31:0] c_mag;
   logic signed [17:0] c_ux, c_uy;
+  logic [31:0] c_ang;
   cordic_arb #(.NC(4)) u_cordic (.clk, .rst, .req(c_req), .rotate(c_rot), .a(c_a), .b(c_b),
-                                 .done(c_done), .mag(c_mag), .ux(c_ux), .uy(c_uy));
+                                 .done(c_done), .mag(c_mag), .ux(c_ux), .uy(c_uy), .ang(c_ang));
 
   // ---------------- physics ----------------
   logic cmd_valid, cmd_bank, phys_busy, phys_ev_bank;
   cmd_t cmd;
   shot_t shot_cmd;
-  logic [3:0] rd0_ball, rd1_ball, cam_rd_ball, ref_rd_ball, ref_wr_ball;
+  logic [4:0] rd0_ball, rd1_ball, cam_rd_ball, ref_rd_ball, ref_wr_ball;
   logic ref_reading, ref_wr_en;
   logic [2:0] ref_wr_field;
   logic signed [31:0] ref_wr_data;
@@ -252,7 +256,7 @@ module snooker_core
     .c_req(c_req[0]), .c_rot(phys_c_rot), .c_a(c_a[0]), .c_b(c_b[0]), .c_done(c_done[0]),
     .c_mag, .c_ux, .c_uy,
     .rd0_ball, .rd0_x, .rd0_y, .rd0_active, .rd1_ball, .rd1_x, .rd1_y, .rd1_stopped,
-    .trace_ball(4'd0), .trace(trace_unused), .trace_bank(1'b0), .moving,
+    .trace_ball(5'd0), .trace(trace_unused), .trace_bank(1'b0), .moving,
     .ev_valid, .ev_type, .ev_bank(phys_ev_bank), .ev_a, .ev_b, .ev_info, .ev_strength,
     .ev_ax, .ev_ay, .ev_bx, .ev_by, .cycles_busy(phys_cycles)
   );
@@ -281,7 +285,8 @@ module snooker_core
   logic ref_cur, free_ball, place_blocked, winner, touching;
   logic [8:0] break_pts;
   logic [2:0] ball_on;
-  logic [3:0] foul_pts, free_id;
+  logic [3:0] foul_pts;
+  logic [4:0] free_id;
   referee u_ref (
     .clk, .rst, .game_reset, .reset_mode(btn_reset_edge ? 2'd0 : reset_mode),
     .start(ref_start), .done(ref_done), .shot_fired, .moving(moving[0]), .shot_active,
@@ -299,10 +304,11 @@ module snooker_core
   logic d_top, d_aim;
   logic signed [31:0] d_cx, d_cy;
   logic signed [17:0] d_cos, d_sin;
-  proj_t d_proj [N_BALLS];
-  logic [3:0] d_order [N_BALLS];
-  logic [3:0] d_count;
-  seg_t d_seg [4];
+  logic [4:0] proj_rd_addr;
+  proj_t proj_rd_data;
+  logic [4:0] d_order [N_BALLS];
+  logic [4:0] d_count;
+  seg_t d_seg [3];
   logic [7:0] d_mx [N_BALLS];
   logic [6:0] d_my [N_BALLS];
   logic [N_BALLS-1:0] d_mact;
@@ -311,35 +317,40 @@ module snooker_core
 
   camera_proj u_cam (
     // Ball in hand is placed from above (doc 2.2).
-    .clk, .rst, .start(proj_start), .done(proj_done), .commit_tick, .view_top(view_top || ref_turn == 2'd1), .in_aim, .psi,
+    .clk, .rst, .game_reset, .start(proj_start), .done(proj_done), .commit_tick,
+    .view_top(view_top || ref_turn == 2'd1), .in_aim, .user_aim_act, .psi,
+    .auto_psi_valid, .auto_psi,
     .rd_ball(cam_rd_ball), .rd_x(rd0_x), .rd_y(rd0_y), .rd_active(rd0_active),
-    .c_req(c_req[1]), .c_a(c_a[1]), .c_b(c_b[1]), .c_rot(c_rot[1]), .c_done(c_done[1]), .c_mag, .c_ux, .c_uy,
+    .c_req(c_req[1]), .c_a(c_a[1]), .c_b(c_b[1]), .c_rot(c_rot[1]), .c_done(c_done[1]),
+    .c_mag, .c_ux, .c_uy, .c_ang,
     .pred1, .pred2, .pred_ok(pred_valid),
-    .d_top, .d_aim, .d_cx, .d_cy, .d_cos, .d_sin, .d_proj, .d_order, .d_count, .d_seg,
+    .d_top, .d_aim, .d_cx, .d_cy, .d_cos, .d_sin, .proj_rd_addr, .proj_rd_data, .d_order, .d_count, .d_seg,
     .d_mx, .d_my, .d_mact, .d_mcx, .d_mcy
   );
 
   // ---------------- per-line setup ----------------
   logic ln_busy, ln_valid;
-  logic signed [31:0] ln_t, ln_x0, ln_y0, ln_dx0, ln_dy0, ln_x1, ln_y1, ln_dx1, ln_dy1;
+  logic [11:0] ln_f_mm;
+  logic signed [31:0] ln_t, ln_w_baulk, ln_x0, ln_y0, ln_dx0, ln_dy0, ln_x1, ln_y1, ln_dx1, ln_dy1;
   logic [23:0] ln_thr_d;
-  logic signed [31:0] ln_sd [4], ln_sdd [4], ln_sa [4], ln_sda [4];
+  logic signed [31:0] ln_sd [3], ln_sdd [3], ln_sw [3], ln_sa [3], ln_sda [3];
 
   line_setup #(.ROM_FILE("rom_ac.mem")) u_line (
     .clk, .rst, .start(line_tick && ENABLE_RENDER), .next_v, .top(d_top), .cam_x(d_cx), .cam_y(d_cy),
-    .cos_psi(d_cos), .sin_psi(d_sin), .seg(d_seg), .busy(ln_busy), .valid(ln_valid), .t(ln_t),
+    .cos_psi(d_cos), .sin_psi(d_sin), .seg(d_seg), .busy(ln_busy), .valid(ln_valid), .f_mm(ln_f_mm), .t(ln_t), .w_baulk(ln_w_baulk),
     .x0(ln_x0), .y0(ln_y0), .dx0(ln_dx0), .dy0(ln_dy0), .x1(ln_x1), .y1(ln_y1), .dx1(ln_dx1), .dy1(ln_dy1),
-    .thr_d(ln_thr_d), .s_d(ln_sd), .s_dd(ln_sdd), .s_a(ln_sa), .s_da(ln_sda)
+    .thr_d(ln_thr_d), .s_d(ln_sd), .s_dd(ln_sdd), .s_w(ln_sw), .s_a(ln_sa), .s_da(ln_sda)
   );
 
   logic slot_busy;
-  logic slot_clear, slot_we;
-  logic [2:0] slot_addr;
-  render_slot_t slot_data;
+  logic lb_we, lb_sh_we;
+  logic [10:0] lb_x;
+  logic [35:0] lb_data;
+  logic [2:0]  lb_sh;
 
   ball_slots #(.K_SLOTS(8)) u_slots (
-    .clk, .rst, .start(slot_tick && ENABLE_RENDER), .next_v, .proj(d_proj), .order(d_order), .count(d_count), .busy(slot_busy),
-    .slot_clear, .slot_we, .slot_addr, .slot_data, .overflow(slot_overflow)
+    .clk, .rst, .start(line_tick && ENABLE_RENDER), .top(d_top), .next_v, .ln_f_mm, .proj_rd_addr, .proj_rd_data, .order(d_order), .count(d_count), .busy(slot_busy),
+    .lb_we, .lb_sh_we, .lb_x, .lb_data, .lb_sh, .overflow(slot_overflow)
   );
 
   // ---------------- sound: ball-ball and pocket only (GAME bank), rtl/snooker_sfx.v ----------------
@@ -366,18 +377,19 @@ module snooker_core
     .sample(), .sample_stb(), .pdm_out(aud_pdm)
   );
 
-  // ---------------- pixels ----------------
+  // ---------------- pixels (54 MHz dual-pixel render -> 108 MHz 1600x900 VGA + HUD) ----------------
   logic hud_on;
-  logic [29:0] hud_rgb;
+  logic [11:0] hud_rgb;
   logic [10:0] hud_u, hud_v;
   logic [10:0] render_h, render_v;
   logic render_de;
-  logic [3:0] render_r, render_g, render_b;
+  logic [3:0] render_r0, render_g0, render_b0;
+  logic [3:0] render_r1, render_g1, render_b1;
   logic render_hs, render_vs;
 
   if (ENABLE_RENDER) begin : g_render
   hud u_hud (
-    .clk, .ce, .u(hud_u), .v(hud_v), .top(d_top), .aim(d_aim), .score, .match, .turn(ref_turn), .cur_player(ref_cur),
+    .clk(pix_clk), .ce(1'b1), .u(hud_u), .v(hud_v), .top(d_top), .aim(d_aim), .score, .match, .turn(ref_turn), .cur_player(ref_cur),
     .score_p, .break_pts, .ball_on, .foul_pts, .free_ball, .free_id, .place_blocked, .winner, .touching,
     .hit_a, .hit_b, .measuring,
     .pending(pending_click), .mx(d_mx), .my(d_my), .mact(d_mact), .mcx(d_mcx), .mcy(d_mcy),
@@ -385,17 +397,21 @@ module snooker_core
   );
 
   renderer #(.K_SLOTS(8)) u_render (
-    .clk, .rst, .ce, .h, .v, .de, .hs, .vs, .line_load, .top(d_top),
-    .ln_valid, .ln_t, .ln_x0, .ln_y0, .ln_dx0, .ln_dy0, .ln_x1, .ln_y1, .ln_dx1, .ln_dy1, .ln_thr_d,
-    .ln_sd, .ln_sdd, .ln_sa, .ln_sda, .seg(d_seg),
-    .slot_clear, .slot_we, .slot_addr, .slot_data,
-    .hud_on, .hud_rgb, .hud_u, .hud_v,
-    .vga_r(render_r), .vga_g(render_g), .vga_b(render_b), .vga_hs(render_hs), .vga_vs(render_vs),
+    .clk, .rst, .ce, .h, .v, .de, .hs, .vs, .line_load, .top(d_top), .aim(d_aim), .hit_a, .hit_b,
+    .ln_valid, .ln_t, .ln_w_baulk, .ln_x0, .ln_y0, .ln_dx0, .ln_dy0, .ln_x1, .ln_y1, .ln_dx1, .ln_dy1, .ln_thr_d,
+    .ln_sd, .ln_sdd, .ln_sw, .ln_sa, .ln_sda, .seg(d_seg),
+    .lb_we, .lb_sh_we, .lb_x, .lb_data, .lb_sh,
+    .vga_r0(render_r0), .vga_g0(render_g0), .vga_b0(render_b0),
+    .vga_r1(render_r1), .vga_g1(render_g1), .vga_b1(render_b1),
+    .vga_hs(render_hs), .vga_vs(render_vs),
     .out_h(render_h), .out_v(render_v), .out_de(render_de)
   );
   video_720p_out u_video_out (
     .render_clk(clk), .render_rst(rst), .render_h, .render_v,
-    .render_r, .render_g, .render_b, .render_de, .pix_clk, .pix_rst,
+    .render_r0, .render_g0, .render_b0,
+    .render_r1, .render_g1, .render_b1,
+    .render_de, .pix_clk, .pix_rst,
+    .hud_u, .hud_v, .hud_on, .hud_rgb,
     .vga_r, .vga_g, .vga_b, .vga_hs, .vga_vs
   );
   end else begin : g_no_render

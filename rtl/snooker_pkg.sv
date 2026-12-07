@@ -1,7 +1,7 @@
 // Shared types and fixed-point conventions (design doc section 1.1).
 //   position : mm * 2^16, velocity / w / S : (mm per substep) * 2^20, unit vector and ratio : Q16.
 package snooker_pkg;
-  localparam int N_BALLS = 13;
+  localparam int N_BALLS = 22;
   localparam logic signed [31:0] TABLE_W = 32'sd233897984;  // 3569 mm
   localparam logic signed [31:0] TABLE_H = 32'sd116523008;  // 1778 mm
   localparam logic signed [31:0] RADIUS  = 32'sd1720320;    // 26.25 mm
@@ -40,13 +40,14 @@ package snooker_pkg;
 
   // Per-ball result of the frame projection.
   typedef struct packed {
-    logic signed [15:0] uc;            // Q4 pixels; 720p needs x through 1279
-    logic signed [14:0] vc, vs;
+    logic signed [15:0] uc;            // Q4 pixels; 1080p needs x through 1919
+    logic signed [15:0] vc, vs;        // Q4 pixels; 16-bit signed covers >1080 + r without wrapping
     logic [11:0] r, rsv;               // Q4 pixels
     logic [13:0] inv;                  // 32/r, Q8
     logic [9:0]  a_s;                  // shadow ellipse ratio, Q4
     logic signed [31:0] c0;            // uc^2 - r^2, Q8 (including off-screen centres)
     logic [29:0] rs2, r2;              // squared shadow and ball radius, Q8
+    logic [11:0] fwd_mm;               // ball forward distance in integer mm (for raised-rail occlusion)
     logic [2:0]  color;
   } proj_t;
 

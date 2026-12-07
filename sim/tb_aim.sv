@@ -92,7 +92,7 @@ module tb_aim;
     cyc(5);
     rst = 0;
     cyc(5);
-    check(gain == 32'd122272, "AIM_GAIN_INIT = 122272 (1000 DPI estimate)");
+    check(gain == 32'd48909, "AIM_GAIN_INIT = 48909 (1/2.5 of 122272)");
 
     // 1. one turn for three CPR values
     foreach (cprs[i]) begin
