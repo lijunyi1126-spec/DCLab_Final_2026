@@ -9,6 +9,9 @@
 // and positive b the top (rtl/hud.sv), so hit_a = -x, hit_b = y. A_MAX = 0.8 radius, the same limit
 // cue_controller uses for the mouse tip.
 // spin_x / spin_y: the same position in percent of the ball radius, rounded (-80..80), for display / UART.
+// y_min (Q16 radii, <= 0, rtl/tip_limit.sv): lowest allowed y with a cushion close behind the cue ball.
+// The down key stops there, and while clamp_en a tip below it is pulled up (with a `changed` pulse,
+// even while lock is on, so turning the aim with the clutch held keeps the tip legal).
 module spin_select #(
   parameter int TICK_CYCLES = 650_000,        // 10 ms at 65 MHz
   parameter int SLOW_STEP = 66,               // 0.001 radius per tick = 0.1 radius/s
@@ -24,6 +27,8 @@ module spin_select #(
   input  logic hold_rt,
   input  logic lock,                          // ignore the keys
   input  logic clear,                         // back to the centre
+  input  logic signed [17:0] y_min,
+  input  logic clamp_en,
   output logic signed [7:0] spin_x,
   output logic signed [7:0] spin_y,
   output logic signed [17:0] hit_a,
@@ -40,6 +45,8 @@ module spin_select #(
   wire any = hold_up || hold_dn || hold_lt || hold_rt;
   wire first = any && !any_d;                 // a key went down with none held before
   wire tick = tcnt == 0;
+  wire low = y < y_min;
+  logic clamp_ev;                             // the evaluation in flight is a pull-up to y_min
 
   // Proposed move, then the circle test on the diagonal and on each axis alone (registered stages).
   logic signed [17:0] step;
@@ -60,6 +67,7 @@ module spin_select #(
     if (hold_lt && !hold_rt) nx = x - step;
     if (hold_up && !hold_dn) ny = y + step;
     if (hold_dn && !hold_up) ny = y - step;
+    if (ny < y_min) ny = y_min;
   end
 
   // Time-multiplexed single-DSP squarer (4 cycles: px2, py2, qx2, qy2) while caching x2/y2.
@@ -90,6 +98,7 @@ module spin_select #(
       held <= '0;
       any_d <= 1'b0;
       sq_st <= 3'd0;
+      clamp_ev <= 1'b0;
     end else begin
       any_d <= any;
       tcnt <= (tick || first) ? TW'(TICK_CYCLES - 1) : tcnt - 1'b1;
@@ -98,11 +107,19 @@ module spin_select #(
 
       unique case (sq_st)
         3'd0: begin
-          if (any && !lock && (tick || first)) begin
+          if (low && clamp_en) begin
+            px <= x;
+            py <= y_min;
+            qx <= x;
+            qy <= y_min;
+            clamp_ev <= 1'b1;
+            sq_st <= 3'd1;
+          end else if (any && !lock && (tick || first)) begin
             px <= nx;
             py <= ny;
             qx <= ix;
             qy <= iy;
+            clamp_ev <= 1'b0;
             sq_st <= 3'd1;
           end
         end
@@ -112,7 +129,7 @@ module spin_select #(
         3'd4: begin qy2 <= sq_prod; sq_st <= 3'd5; end
         3'd5: begin
           sq_st <= 3'd0;
-          if (!lock) begin
+          if (!lock || clamp_ev) begin
             if (px2 + py2 <= R2) begin
               x <= px; y <= py; x2 <= px2; y2 <= py2; changed <= (px != x) || (py != y);
             end else if (px != x && px2 + y2 <= R2) begin

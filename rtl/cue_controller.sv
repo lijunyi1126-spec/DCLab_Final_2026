@@ -45,6 +45,7 @@ module cue_controller #(
   input  logic auto_psi_valid,    // pulse: auto-aim toward nearest ball after shot ends
   input  logic [31:0] auto_psi,
   output logic user_aim_act,      // pulse: player manually moved aim or clicked
+  input  logic signed [17:0] b_min, // lowest tip height allowed (cushion close behind, rtl/tip_limit.sv)
   output logic place_move,
   output logic signed [7:0] place_dx,
   output logic signed [7:0] place_dy,
@@ -69,6 +70,9 @@ module cue_controller #(
   localparam logic signed [17:0] A_MAX = 18'sd52429;      // 0.8
   localparam logic signed [17:0] EDGE_EXIT = 18'sd45875;  // 0.7
   localparam logic signed [35:0] A_MAX2 = 36'(A_MAX) * 36'(A_MAX);
+  function automatic logic signed [17:0] b_clamp(input logic signed [17:0] b);
+    return b < b_min ? b_min : b;
+  endfunction
   localparam logic signed [31:0] V_MIN = 32'sd21850;      // 0.01 m/s
   localparam logic signed [31:0] V_MAX = 32'sd15291733;   // 7 m/s
   localparam int V_SCALE = 2185;                          // mm/s to velocity format
@@ -169,6 +173,11 @@ module cue_controller #(
       if (aim_bump) aim_version <= aim_version + 16'd1;
       unique case (st)
         AIM: begin
+          // Cushion close behind the cue ball: pull the tip up to the lowest allowed height.
+          if (!hold && hit_b < b_min) begin
+            hit_b <= b_min;
+            aim_version <= aim_version + 16'd1;
+          end
           // Single and double click arbitration.
           if (pending_click) begin
             if (click_cnt == 0) begin
@@ -207,7 +216,7 @@ module cue_controller #(
             end
             if (!aim_only && r2_next <= A_MAX2) begin
               if (!rotate) hit_a <= a_try;
-              hit_b <= b_try;
+              hit_b <= b_clamp(b_try);
             end
             if (aim_only || tip_only) edge_mode <= 1'b0;
             else if (rotate) edge_mode <= 1'b1;
@@ -225,7 +234,7 @@ module cue_controller #(
           end
           if (box_tip_set && !hold) begin
             hit_a <= box_tip_a;
-            hit_b <= box_tip_b;
+            hit_b <= b_clamp(box_tip_b);
             edge_mode <= 1'b0;
             aim_version <= aim_version + 16'd1;
           end
@@ -240,7 +249,7 @@ module cue_controller #(
           if (power_valid) begin
             shot.psi <= psi;
             shot.a <= hit_a;
-            shot.b <= hit_b;
+            shot.b <= b_clamp(hit_b);
             shot.cos_a <= 18'sd65536;
             shot.sin_a <= 18'sd0;
             shot.v0 <= v_scaled < V_MIN ? V_MIN : v_scaled > V_MAX ? V_MAX : v_scaled;

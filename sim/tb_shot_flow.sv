@@ -43,14 +43,14 @@ module tb_shot_flow;
     .clk, .rst, .mouse_valid, .dx, .dy(8'sd0), .buttons(8'd0), .power_valid(g_valid), .power_mm_s(g_mm),
     .game_moving, .game_reset, .hold(1'b0), .in_hand(1'b0), .aim_bump(1'b0),
     .box_mode, .box_engage(box_level[5]), .aim_valid(1'b0), .aim_delta(32'sd0), .aim_zero(1'b0), .aim_step_cw(1'b0), .aim_step_ccw(1'b0),
-    .box_ok(box_press[4]), .box_tip_set(tip_set), .box_tip_a(tip_a), .box_tip_b(tip_b),
+    .box_ok(box_press[4]), .box_tip_set(tip_set), .box_tip_a(tip_a), .box_tip_b(tip_b), .b_min(-18'sd52429),
     .shot_mm_s,
     .place_move(), .place_dx(), .place_dy(), .place_confirm(), .in_aim, .measuring, .pending_click, .psi, .hit_a, .hit_b,
     .aim_version, .shot_valid, .shot, .replay_request(replay), .view_top(view_top_cue)
   );
   spin_select #(.TICK_CYCLES(TK)) u_spin (
     .clk, .rst, .hold_up(box_level[0]), .hold_dn(box_level[1]), .hold_lt(box_level[2]), .hold_rt(box_level[3]),
-    .lock(!in_aim || box_level[5]), .clear(game_reset || shot_valid), .spin_x, .spin_y, .hit_a(tip_a), .hit_b(tip_b), .changed(tip_set)
+    .lock(!in_aim || box_level[5]), .clear(game_reset || shot_valid), .y_min(-18'sd52429), .clamp_en(in_aim), .spin_x, .spin_y, .hit_a(tip_a), .hit_b(tip_b), .changed(tip_set)
   );
   logic view_flip;
   always_ff @(posedge clk) if (rst) view_flip <= 0; else if (box_press[6]) view_flip <= !view_flip;

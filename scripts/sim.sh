@@ -17,5 +17,5 @@ cd "$ABS"
 rm -rf xsim.dir
 cp -r "$WORK/xsim.dir" . 2>/dev/null || true
 cp rtl/gen/*.mem .
-"$V/xsim.bat" "${TOP}_sim" -nolog -R 2>&1 | grep -vE "^(INFO|\*\*\*\*|  \*\*|source|# )" | tail -40
+"$V/xsim.bat" "${TOP}_sim" -nolog -R $XSIM_ARGS 2>&1 | grep -vE "^(INFO|\*\*\*\*|  \*\*|source|# )" | tail -40
 rm -rf xsim.dir .Xil xsim*.jou xsim*.log xsim*.pb rom_*.mem 2>/dev/null || true

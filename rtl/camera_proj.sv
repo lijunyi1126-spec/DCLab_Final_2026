@@ -24,6 +24,12 @@ module camera_proj
   input  logic [31:0] psi,
   output logic auto_psi_valid,
   output logic [31:0] auto_psi,
+  // For tip_limit: cos / sin of psi (valid while aim_ok) and the cue ball position read each frame.
+  output logic aim_ok,
+  output logic signed [17:0] aim_cos,
+  output logic signed [17:0] aim_sin,
+  output logic signed [31:0] cue_pos_x,
+  output logic signed [31:0] cue_pos_y,
   // ball state, bank 0
   output logic [4:0] rd_ball,
   input  logic signed [31:0] rd_x,
@@ -164,6 +170,11 @@ module camera_proj
   endtask
 
   assign rd_ball = k;
+  assign aim_ok = cache_ok && cached_psi == psi && !trans_active;
+  assign aim_cos = aim_c;
+  assign aim_sin = aim_s;
+  assign cue_pos_x = cue_x;
+  assign cue_pos_y = cue_y;
   wire signed [24:0] r_wide = $signed(25'(p_cur.r));
 
   always_ff @(posedge clk) begin

@@ -45,12 +45,13 @@ module renderer
   input  logic signed [31:0] ln_sa [3],
   input  logic signed [31:0] ln_sda [3],
   input  seg_t seg [3],
-  // ball_slots ping-pong line-buffer write port (pre-shaded 36-bit ball + 3-bit shadow)
-  input  logic        lb_we,
-  input  logic        lb_sh_we,
-  input  logic [10:0] lb_x,
-  input  logic [35:0] lb_data,     // {valid(1), cov(8), r(9), g(9), b(9)}
-  input  logic [2:0]  lb_sh,       // 0..6 smooth shadow level
+  // ball_slots ping-pong line-buffer pair write port (even pixel 2*lb_xp, odd pixel 2*lb_xp + 1;
+  // pre-shaded 36-bit ball {valid, occ_d(4), cov(7), r, g, b} + 3-bit shadow level)
+  input  logic [9:0]  lb_xp,
+  input  logic        lb_we_e, lb_we_o,
+  input  logic        lb_sh_we_e, lb_sh_we_o,
+  input  logic [35:0] lb_data_e, lb_data_o,
+  input  logic [2:0]  lb_sh_e, lb_sh_o,
   // dual-pixel output (lane 0 = even 2*out_h, lane 1 = odd 2*out_h + 1)
   output logic [3:0] vga_r0, vga_g0, vga_b0,
   output logic [3:0] vga_r1, vga_g1, vga_b1,
@@ -145,10 +146,10 @@ module renderer
     end
   end
   always_ff @(posedge clk) begin
-    if (lb_we && !lb_x[0])    ball_lb_e[{~rd_bank, lb_x[10:1]}] <= lb_data;
-    if (lb_we &&  lb_x[0])    ball_lb_o[{~rd_bank, lb_x[10:1]}] <= lb_data;
-    if (lb_sh_we && !lb_x[0]) sh_lb_e[{~rd_bank, lb_x[10:1]}]   <= lb_sh;
-    if (lb_sh_we &&  lb_x[0]) sh_lb_o[{~rd_bank, lb_x[10:1]}]   <= lb_sh;
+    if (lb_we_e)    ball_lb_e[{~rd_bank, lb_xp}] <= lb_data_e;
+    if (lb_we_o)    ball_lb_o[{~rd_bank, lb_xp}] <= lb_data_o;
+    if (lb_sh_we_e) sh_lb_e[{~rd_bank, lb_xp}]   <= lb_sh_e;
+    if (lb_sh_we_o) sh_lb_o[{~rd_bank, lb_xp}]   <= lb_sh_o;
   end
 
   // ---------------- single shared 5-cycle background sampler (arrives at Stage 5) ----------------

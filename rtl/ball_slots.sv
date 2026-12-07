@@ -1,8 +1,13 @@
-// Per-scanline single-pipeline ball shader & 6-level soft-shadow rasterizer for 1920x1080
-// into a ping-pong BRAM line buffer (even/odd split for 2-pixel/clock renderer reads).
-// PPA optimization: performs rom_shade (single-port) + BALL_RGB shading ONCE here instead of
-// duplicating 2x in renderer.sv, packing pre-shaded {valid(1), cov(8), r(9), g(9), b(9)} = 36b.
-// Walks d_order back-to-front so nearer balls naturally overwrite farther balls.
+// Per-scanline ball shader & 7-level soft-shadow rasterizer for 1920x1080 into a ping-pong BRAM
+// line buffer that is split into even / odd pixel banks.
+// Throughput (1080p has 1100 clocks per scanline):
+//  - the walk covers one aligned pixel pair (2p, 2p + 1) per clock and writes both banks at once;
+//  - the six per-ball products run on two pipelined multipliers (about 10 clocks per ball);
+//  - if a line still overruns, `stop` (line_load) aborts it so no write lands in the next line's
+//    buffer and the next line starts on time; `overflow` counts the aborted lines (saturating).
+// Shading (rom_shade + BALL_RGB) is done here once per pixel, packing pre-shaded
+// {valid(1), occ_d(4), cov(7), r(8), g(8), b(8)} = 36 bits per pixel.
+// Walks d_order back-to-front so nearer balls overwrite farther balls.
 module ball_slots
   import snooker_pkg::*;
   import snooker_gen_pkg::*;
@@ -10,6 +15,7 @@ module ball_slots
   input  logic clk,
   input  logic rst,
   input  logic start,
+  input  logic stop,               // line_load: the line buffer is swapped at this clock
   input  logic top,
   input  logic [10:0] next_v,
   input  logic [11:0] ln_f_mm,     // scanline forward distance to z=0 plane in integer mm
@@ -18,40 +24,46 @@ module ball_slots
   input  logic [4:0] order [N_BALLS],
   input  logic [4:0] count,
   output logic busy,
-  // Ping-pong line-buffer write port to dual-pixel renderer.sv
-  output logic        lb_we,
-  output logic        lb_sh_we,
-  output logic [10:0] lb_x,        // 0..1919 (lb_x[0] selects even/odd bank!)
-  output logic [35:0] lb_data,     // {valid(1), occ_d(4), cov(7), r(8), g(8), b(8)} pre-shaded!
-  output logic [2:0]  lb_sh,       // 0..6 smooth soft shadow level
+  // Pair write port into renderer.sv: even pixel 2*lb_xp, odd pixel 2*lb_xp + 1
+  output logic [9:0]  lb_xp,
+  output logic        lb_we_e, lb_we_o,
+  output logic        lb_sh_we_e, lb_sh_we_o,
+  output logic [35:0] lb_data_e, lb_data_o,
+  output logic [2:0]  lb_sh_e, lb_sh_o,
   output logic [3:0]  overflow
 );
-  typedef enum logic [3:0] {
-    IDLE, SCAN, M1, M2, M3, M4, M5, M6, WALK, W
-  } st_t;
-  st_t st, ret;
+  typedef enum logic [2:0] {IDLE, SCAN, B1, B2, B3, COLLECT, INIT, WALK} st_t;
+  st_t st;
 
-  logic mstart, mvalid;
-  logic signed [31:0] ma;
-  logic signed [17:0] mb;
-  logic signed [49:0] mraw;
-  logic signed [31:0] mr;
-  mul_pipe u_mul (.clk, .start(mstart), .a(ma), .b(mb), .valid(mvalid), .raw(mraw), .q16(mr));
+  // Two pipelined multipliers: A = dys^2 then dys^2 * a_s, B = dy^2, dy*inv, dx0^2, dx0*inv.
+  logic a_start, a_valid, b_start, b_valid;
+  logic signed [31:0] a_a, b_a;
+  logic signed [17:0] a_b, b_b;
+  logic signed [49:0] a_raw, b_raw;
+  mul_pipe u_mul_a (.clk, .start(a_start), .a(a_a), .b(a_b), .valid(a_valid), .raw(a_raw), .q16());
+  mul_pipe u_mul_b (.clk, .start(b_start), .a(b_a), .b(b_b), .valid(b_valid), .raw(b_raw), .q16());
+  logic [1:0] a_cnt;
+  logic [2:0] b_cnt;
+  logic [1:0] flush;   // clocks left until an aborted line's products have left the multipliers
+  wire collecting = (st == B1) || (st == B2) || (st == B3) || (st == COLLECT);
+  logic signed [31:0] r_dy2, r_sh;
+  logic signed [29:0] r_dyinv, r_dxinv;
+  logic signed [30:0] r_dx2;
 
   logic [4:0] k;
   proj_t p_r;
   logic in_ball_r, in_sh_r, dir;
   logic signed [15:0] dy_r, dys_r, dx0_r;
-  logic signed [31:0] dy2, off_r;
+  logic signed [31:0] off_r;
   logic signed [30:0] e0, cur_e;
-  logic signed [24:0] cur_de;
+  logic signed [24:0] de0, cur_de;
   logic signed [29:0] tx0, cur_tx;
-  logic [10:0] x_start, cur_x;
+  logic [9:0] p_start, cur_p;
   logic [6:0] ty_r;
   logic [3:0] occ_d_r;
 
   // 7-bit texture index (0..127) for 128x128 rom_shade.mem
-  // inv is 32/r in Q8, dx is Q4 -> m is (dx/r)*32 in Q12 -> m >>> 11 is (dx/r)*64!
+  // inv is 32/r in Q8, dx is Q4 -> m is (dx/r)*32 in Q12 -> m >>> 11 is (dx/r)*64
   function automatic logic [6:0] tex_index7(input logic signed [29:0] m);
     logic signed [29:0] off;
     off = (m >>> 11) + 30'sd64;
@@ -70,178 +82,185 @@ module ball_slots
   wire signed [11:0] xc_raw = p.uc[15:4];
   wire [10:0] x_clamp = (xc_raw < 12'sd0) ? 11'd0 :
                         (xc_raw > 12'sd1919) ? 11'd1919 : 11'(xc_raw);
+  wire [10:0] x_even = {x_clamp[10:1], 1'b0};
+  wire signed [15:0] dx0 = 16'({x_even, 4'd0}) - p.uc;
+  wire signed [17:0] inv18 = $signed({4'd0, p.inv});
 
-  // Walk-stage hit tests + 6-level smooth soft shadow
+  // ---------------- walk: hit tests for both pixels of the current pair ----------------
   wire [17:0] thr_cur = {p_r.r, 4'd0};
-  wire ball_hit = in_ball_r && (33'(cur_e) < $signed(33'(thr_cur)));
-  wire full_hit = 33'(cur_e) <= -$signed(33'(thr_cur));
-  wire signed [32:0] es_cur = 33'(cur_e) + 33'(off_r);
-  wire sh_hit = in_sh_r && (es_cur < 0);
+  wire signed [29:0] inv16 = 30'({p_r.inv, 4'd0});
+  wire signed [30:0] e_a = cur_e;
+  wire signed [30:0] e_b = cur_e + 31'(cur_de);
+  wire signed [29:0] tx_a = cur_tx;
+  wire signed [29:0] tx_b = cur_tx + inv16;
 
-  // Smooth 7-level shadow from depth inside shadow ellipse (-es_cur vs rs2)
-  wire [31:0] sh_depth = sh_hit ? 32'(-es_cur) : 32'd0;
-  wire [31:0] rs2_q    = {2'd0, p_r.rs2};
-  wire [31:0] rs2_1_16 = rs2_q >> 4;
-  wire [31:0] rs2_1_8  = rs2_q >> 3;
-  wire [31:0] rs2_2_8  = rs2_q >> 2;
-  wire [31:0] rs2_3_8  = rs2_2_8 + rs2_1_8;
-  wire [31:0] rs2_4_8  = rs2_q >> 1;
-  wire [31:0] rs2_5_8  = rs2_4_8 + rs2_1_8;
-  logic [2:0] sh_lvl_cur;
-  always_comb begin
-    if (!sh_hit)                    sh_lvl_cur = 3'd0;
-    else if (sh_depth >= rs2_5_8)   sh_lvl_cur = 3'd7; // deep contact umbra (12.5% cloth)
-    else if (sh_depth >= rs2_4_8)   sh_lvl_cur = 3'd6; // 18.75%
-    else if (sh_depth >= rs2_3_8)   sh_lvl_cur = 3'd5; // 31.25%
-    else if (sh_depth >= rs2_2_8)   sh_lvl_cur = 3'd4; // 43.75%
-    else if (sh_depth >= rs2_1_8)   sh_lvl_cur = 3'd3; // 56.25%
-    else if (sh_depth >= rs2_1_16)  sh_lvl_cur = 3'd2; // 75.0%
-    else                            sh_lvl_cur = 3'd1; // soft outer penumbra (87.5%)
-  end
+  function automatic logic ball_in(input logic signed [30:0] e);
+    return in_ball_r && (33'(e) < $signed(33'(thr_cur)));
+  endfunction
+  function automatic logic ball_full(input logic signed [30:0] e);
+    return 33'(e) <= -$signed(33'(thr_cur));
+  endfunction
+  function automatic logic sh_in(input logic signed [30:0] e);
+    return in_sh_r && ((33'(e) + 33'(off_r)) < 0);
+  endfunction
+  // Smooth 7-level shadow from depth inside the shadow ellipse (-(e + off) vs rs2)
+  function automatic logic [2:0] sh_level(input logic signed [30:0] e);
+    logic [31:0] d, q;
+    d = 32'(-(33'(e) + 33'(off_r)));
+    q = {2'd0, p_r.rs2};
+    if      (d >= (q >> 1) + (q >> 3)) return 3'd7; // deep contact umbra (12.5% cloth)
+    else if (d >= (q >> 1))            return 3'd6; // 18.75%
+    else if (d >= (q >> 2) + (q >> 3)) return 3'd5; // 31.25%
+    else if (d >= (q >> 2))            return 3'd4; // 43.75%
+    else if (d >= (q >> 3))            return 3'd3; // 56.25%
+    else if (d >= (q >> 4))            return 3'd2; // 75.0%
+    else                               return 3'd1; // soft outer penumbra (87.5%)
+  endfunction
 
-  // Single-port 128x128 ball shading ROM (shared 1x here instead of 2x TDP in renderer!)
-  wire [6:0] cur_tx_idx = tex_index7(cur_tx);
-  logic [17:0] shade_w1;
-  rom_sync #(.DEPTH(32768), .WIDTH(18), .FILE("rom_shade.mem")) u_shade (
-    .clk, .ce(1'b1), .addr({top, ty_r, cur_tx_idx}), .q(shade_w1)
+  wire hit_ba = ball_in(e_a), hit_bb = ball_in(e_b);
+  wire hit_sa = sh_in(e_a),   hit_sb = sh_in(e_b);
+  wire pair_hit = hit_ba || hit_bb || hit_sa || hit_sb;
+
+  // Dual-port 128x128 ball shading ROM: port A even pixel, port B odd pixel.
+  logic [17:0] shade_a, shade_b;
+  rom_tdp #(.DEPTH(32768), .WIDTH(18), .FILE("rom_shade.mem")) u_shade (
+    .clk, .ce(1'b1),
+    .addr_a({top, ty_r, tex_index7(tx_a)}), .q_a(shade_a),
+    .addr_b({top, ty_r, tex_index7(tx_b)}), .q_b(shade_b)
   );
 
-  // 1-cycle pipelined coverage + 1x ball shading DSP multiply & line-buffer write stage
-  logic        w_ball, w_sh_en, w_full;
-  logic [2:0]  w_sh_lvl;
-  logic [10:0] w_x;
+  // Write stage registers (one clock behind WALK, aligned with the ROM output).
+  logic        w_ba, w_bb, w_sa, w_sb, w_fa, w_fb;
+  logic [2:0]  w_la, w_lb;
+  logic [9:0]  w_p;
   logic [2:0]  w_col;
   logic [3:0]  w_occ_d;
-  (* use_dsp = "yes" *) logic signed [32:0] covm_w;
+  (* use_dsp = "yes" *) logic signed [32:0] covm_a, covm_b;
+
+  function automatic logic [35:0] shade_px(input logic signed [32:0] covm, input logic full,
+                                           input logic [17:0] shade, input logic [2:0] col,
+                                           input logic [3:0] occ_d);
+    logic signed [32:0] c;
+    logic [7:0]  cov8;
+    logic [29:0] base;
+    logic [17:0] mr_c, mg_c, mb_c;
+    logic [10:0] spec, bnc;
+    logic [12:0] rv, gv, bv;
+    logic [9:0]  r10, g10, b10;
+    c = 33'sd128 - (covm >>> 14);
+    cov8 = full ? 8'd255 : (c <= 0 ? 8'd0 : c >= 255 ? 8'd255 : c[7:0]);
+    base = BALL_RGB[col];
+    mr_c = 18'(base[29:20]) * 18'(shade[7:0]);
+    mg_c = 18'(base[19:10]) * 18'(shade[7:0]);
+    mb_c = 18'(base[9:0])   * 18'(shade[7:0]);
+    spec = 11'(shade[15:8]) << 2;
+    bnc  = 11'(shade[17:16]) << 2;
+    rv   = 13'(mr_c >> 8) + 13'(spec);
+    gv   = 13'(mg_c >> 8) + 13'(spec) + 13'(bnc);
+    bv   = 13'(mb_c >> 8) + 13'(spec);
+    r10  = rv > 13'd1023 ? 10'd1023 : rv[9:0];
+    g10  = gv > 13'd1023 ? 10'd1023 : gv[9:0];
+    b10  = bv > 13'd1023 ? 10'd1023 : bv[9:0];
+    return {1'b1, occ_d, cov8[7:1], r10[9:2], g10[9:2], b10[9:2]};
+  endfunction
 
   assign busy = (st != IDLE);
-  assign overflow = 4'd0;
+
+  // Next ball, or done.
+  task automatic next_ball();
+    if (k == 5'd0) st <= IDLE;
+    else begin
+      k  <= k - 5'd1;
+      st <= SCAN;
+    end
+  endtask
+
+  // Backward walk starts at the pair left of p_start: e(a - 2) = e(a) - 2 de(a) + 1536.
+  task automatic go_back();
+    dir    <= 1'b1;
+    cur_p  <= p_start - 10'd1;
+    cur_e  <= e0 - 31'(de0 <<< 1) + 31'sd1536;
+    cur_de <= de0 - 25'sd1024;
+    cur_tx <= tx0 - (inv16 <<< 1);
+  endtask
 
   always_ff @(posedge clk) begin
-    mstart  <= 1'b0;
-    w_ball  <= 1'b0;
-    w_sh_en <= 1'b0;
+    a_start <= 1'b0;
+    b_start <= 1'b0;
+    w_ba <= 1'b0; w_bb <= 1'b0; w_sa <= 1'b0; w_sb <= 1'b0;
 
-    // Output stage: compute 8-bit coverage + 1x pre-shaded 9-bit linear RGB into Bank A/B
-    lb_we    <= w_ball;
-    lb_sh_we <= w_sh_en;
-    lb_sh    <= w_sh_lvl;
-    lb_x     <= w_x;
-    begin
-      logic signed [32:0] c;
-      logic [7:0]  cov8;
-      logic [29:0] base;
-      logic [17:0] mr_c, mg_c, mb_c;
-      logic [10:0] spec, bnc;
-      logic [12:0] rv, gv, bv;
-      logic [9:0]  r10, g10, b10;
-      c = 33'sd128 - (covm_w >>> 14);
-      cov8 = w_full ? 8'd255 : (c <= 0 ? 8'd0 : c >= 255 ? 8'd255 : c[7:0]);
-      base = BALL_RGB[w_col];
-      mr_c = 18'(base[29:20]) * 18'(shade_w1[7:0]);
-      mg_c = 18'(base[19:10]) * 18'(shade_w1[7:0]);
-      mb_c = 18'(base[9:0])   * 18'(shade_w1[7:0]);
-      spec = 11'(shade_w1[15:8]) << 2;
-      bnc  = 11'(shade_w1[17:16]) << 2;
-      rv   = 13'(mr_c >> 8) + 13'(spec);
-      gv   = 13'(mg_c >> 8) + 13'(spec) + 13'(bnc);
-      bv   = 13'(mb_c >> 8) + 13'(spec);
-      r10  = rv > 13'd1023 ? 10'd1023 : rv[9:0];
-      g10  = gv > 13'd1023 ? 10'd1023 : gv[9:0];
-      b10  = bv > 13'd1023 ? 10'd1023 : bv[9:0];
-      lb_data <= {1'b1, w_occ_d, cov8[7:1], r10[9:2], g10[9:2], b10[9:2]};
+    // Output stage: pre-shade both pixels and write the pair.
+    lb_xp      <= w_p;
+    lb_we_e    <= w_ba;
+    lb_we_o    <= w_bb;
+    lb_sh_we_e <= w_sa;
+    lb_sh_we_o <= w_sb;
+    lb_sh_e    <= w_la;
+    lb_sh_o    <= w_lb;
+    lb_data_e  <= shade_px(covm_a, w_fa, shade_a, w_col, w_occ_d);
+    lb_data_o  <= shade_px(covm_b, w_fb, shade_b, w_col, w_occ_d);
+
+    // Multiplier results, in issue order per multiplier.
+    if (flush != 2'd0) flush <= flush - 2'd1;
+    if (a_valid && collecting) begin
+      a_cnt <= a_cnt + 2'd1;
+      if (a_cnt == 2'd0) begin
+        a_a <= 32'(a_raw);            // dys^2 * a_s
+        a_b <= 18'(p_r.a_s);
+        a_start <= 1'b1;
+      end else begin
+        r_sh <= 32'(a_raw >>> 4);
+      end
+    end
+    if (b_valid && collecting) begin
+      b_cnt <= b_cnt + 3'd1;
+      unique case (b_cnt)
+        3'd0: r_dy2   <= 32'(b_raw);
+        3'd1: r_dyinv <= b_raw[29:0];
+        3'd2: r_dx2   <= 31'(b_raw);
+        default: r_dxinv <= b_raw[29:0];
+      endcase
     end
 
     unique case (st)
-      IDLE: if (start) begin
-        if (count != 5'd0) begin
-          k <= count - 5'd1;
-          st <= SCAN;
-        end
+      IDLE: if (start && count != 5'd0) begin
+        k  <= count - 5'd1;
+        st <= SCAN;
       end
 
-      SCAN: begin
+      SCAN: if (flush == 2'd0) begin
         if (in_ball || in_sh) begin
           p_r       <= p;
           in_ball_r <= in_ball;
           in_sh_r   <= in_sh;
           dy_r      <= dy;
           dys_r     <= dys;
-          x_start   <= x_clamp;
-          dx0_r     <= 16'({x_clamp, 4'd0}) - p.uc;
-          ma        <= 32'(dy);
-          mb        <= 18'(dy);
-          mstart    <= 1'b1;
-          ret       <= M1;
-          st        <= W;
-        end else if (k == 5'd0) begin
-          st <= IDLE;
+          dx0_r     <= dx0;
+          p_start   <= x_even[10:1];
+          a_cnt     <= 2'd0;
+          b_cnt     <= 3'd0;
+          a_a <= 32'(dys); a_b <= 18'(dys); a_start <= 1'b1;
+          b_a <= 32'(dy);  b_b <= 18'(dy);  b_start <= 1'b1;
+          st <= B1;
         end else begin
-          k <= k - 5'd1;
+          next_ball();
         end
       end
+      B1: begin b_a <= 32'(dy_r);  b_b <= $signed({4'd0, p_r.inv}); b_start <= 1'b1; st <= B2; end
+      B2: begin b_a <= 32'(dx0_r); b_b <= 18'(dx0_r);                 b_start <= 1'b1; st <= B3; end
+      B3: begin b_a <= 32'(dx0_r); b_b <= $signed({4'd0, p_r.inv}); b_start <= 1'b1; st <= COLLECT; end
+      COLLECT: if (a_cnt == 2'd2 && b_cnt == 3'd4) st <= INIT;
 
-      W: if (mvalid) st <= ret;
-
-      M1: begin
-        dy2 <= 32'(mraw);
-        if (in_sh_r) begin
-          ma <= 32'(dys_r);
-          mb <= 18'(dys_r);
-          mstart <= 1'b1;
-          ret <= M2;
-          st <= W;
-        end else begin
-          off_r <= 32'h3FFF_FFFF;
-          ma <= 32'(dy_r);
-          mb <= $signed({4'd0, p_r.inv});
-          mstart <= 1'b1;
-          ret <= M4;
-          st <= W;
-        end
-      end
-
-      M2: begin
-        ma <= 32'(mraw);
-        mb <= 18'(p_r.a_s);
-        mstart <= 1'b1;
-        ret <= M3;
-        st <= W;
-      end
-
-      M3: begin
-        off_r <= 32'(mraw >>> 4) - 32'(p_r.rs2) - dy2 + 32'(p_r.r2);
-        ma <= 32'(dy_r);
-        mb <= $signed({4'd0, p_r.inv});
-        mstart <= 1'b1;
-        ret <= M4;
-        st <= W;
-      end
-
-      M4: begin
-        ty_r <= tex_index7(mraw[29:0]);
-        ma <= 32'(dx0_r);
-        mb <= 18'(dx0_r);
-        mstart <= 1'b1;
-        ret <= M5;
-        st <= W;
-      end
-
-      M5: begin
-        e0 <= 31'(mraw) + 31'(dy2) - 31'(p_r.r2);
-        ma <= 32'(dx0_r);
-        mb <= $signed({4'd0, p_r.inv});
-        mstart <= 1'b1;
-        ret <= M6;
-        st <= W;
-      end
-
-      M6: begin
-        tx0     <= mraw[29:0];
-        cur_x   <= x_start;
-        cur_e   <= e0;
+      INIT: begin
+        off_r   <= in_sh_r ? r_sh - 32'(p_r.rs2) - r_dy2 + 32'(p_r.r2) : 32'h3FFF_FFFF;
+        ty_r    <= tex_index7(r_dyinv);
+        e0      <= r_dx2 + 31'(r_dy2) - 31'(p_r.r2);
+        cur_e   <= r_dx2 + 31'(r_dy2) - 31'(p_r.r2);
+        de0     <= 25'(32 * 32'(dx0_r)) + 25'sd256;
         cur_de  <= 25'(32 * 32'(dx0_r)) + 25'sd256;
-        cur_tx  <= mraw[29:0];
+        tx0     <= r_dxinv;
+        cur_tx  <= r_dxinv;
+        cur_p   <= p_start;
         dir     <= 1'b0;
         begin
           logic [11:0] df_mm, f1_mm, b_fwd;
@@ -262,76 +281,72 @@ module ball_slots
           end
           occ_d_r <= occ_c;
         end
-        st      <= WALK;
+        st <= WALK;
       end
 
       WALK: begin
-        if (ball_hit || sh_hit) begin
-          w_ball   <= ball_hit;
-          w_sh_en  <= sh_hit;
-          w_sh_lvl <= sh_lvl_cur;
-          w_full   <= full_hit;
-          w_x      <= cur_x;
-          w_col    <= p_r.color;
-          w_occ_d  <= occ_d_r;
-          covm_w   <= 18'(cur_e) * $signed({1'b0, p_r.inv});
-
+        if (pair_hit) begin
+          w_ba    <= hit_ba;
+          w_bb    <= hit_bb;
+          w_sa    <= hit_sa;
+          w_sb    <= hit_sb;
+          w_fa    <= ball_full(e_a);
+          w_fb    <= ball_full(e_b);
+          w_la    <= sh_level(e_a);
+          w_lb    <= sh_level(e_b);
+          w_p     <= cur_p;
+          w_col   <= p_r.color;
+          w_occ_d <= occ_d_r;
+          covm_a  <= 18'(e_a) * $signed({1'b0, p_r.inv});
+          covm_b  <= 18'(e_b) * $signed({1'b0, p_r.inv});
           if (!dir) begin
-            if (cur_x == 11'd1919) begin
-              if (x_start > 11'd0) begin
-                dir    <= 1'b1;
-                cur_x  <= x_start - 11'd1;
-                cur_e  <= e0 + 31'(-32 * 32'(dx0_r) + 32'sd256);
-                cur_de <= 25'(-32 * 32'(dx0_r) + 32'sd768);
-                cur_tx <= tx0 - 30'({p_r.inv, 4'd0});
-              end else if (k == 5'd0) begin
-                st <= IDLE;
-              end else begin
-                k  <= k - 5'd1;
-                st <= SCAN;
-              end
+            if (cur_p == 10'd959) begin
+              if (p_start != 10'd0) go_back();
+              else next_ball();
             end else begin
-              cur_x  <= cur_x + 11'd1;
-              cur_e  <= cur_e + 31'(cur_de);
-              cur_de <= cur_de + 25'sd512;
-              cur_tx <= cur_tx + 30'({p_r.inv, 4'd0});
+              cur_p  <= cur_p + 10'd1;
+              cur_e  <= cur_e + 31'(cur_de <<< 1) + 31'sd512;
+              cur_de <= cur_de + 25'sd1024;
+              cur_tx <= cur_tx + (inv16 <<< 1);
             end
           end else begin
-            if (cur_x == 11'd0) begin
-              if (k == 5'd0) st <= IDLE;
-              else begin k <= k - 5'd1; st <= SCAN; end
-            end else begin
-              cur_x  <= cur_x - 11'd1;
-              cur_e  <= cur_e + 31'(cur_de);
-              cur_de <= cur_de + 25'sd512;
-              cur_tx <= cur_tx - 30'({p_r.inv, 4'd0});
+            if (cur_p == 10'd0) next_ball();
+            else begin
+              cur_p  <= cur_p - 10'd1;
+              cur_e  <= cur_e - 31'(cur_de <<< 1) + 31'sd1536;
+              cur_de <= cur_de - 25'sd1024;
+              cur_tx <= cur_tx - (inv16 <<< 1);
             end
           end
+        end else if (!dir && p_start != 10'd0) begin
+          go_back();
         end else begin
-          if (!dir && x_start > 11'd0) begin
-            dir    <= 1'b1;
-            cur_x  <= x_start - 11'd1;
-            cur_e  <= e0 + 31'(-32 * 32'(dx0_r) + 32'sd256);
-            cur_de <= 25'(-32 * 32'(dx0_r) + 32'sd768);
-            cur_tx <= tx0 - 30'({p_r.inv, 4'd0});
-          end else if (k == 5'd0) begin
-            st <= IDLE;
-          end else begin
-            k  <= k - 5'd1;
-            st <= SCAN;
-          end
+          next_ball();
         end
       end
 
       default: st <= IDLE;
     endcase
 
+    // Line buffer swapped: drop the rest of an overrunning line and anything still in flight.
+    if (stop) begin
+      if (st != IDLE && overflow != 4'hF) overflow <= overflow + 4'd1;
+      st <= IDLE;
+      flush <= 2'd3;
+      a_start <= 1'b0;
+      b_start <= 1'b0;
+      w_ba <= 1'b0; w_bb <= 1'b0; w_sa <= 1'b0; w_sb <= 1'b0;
+      lb_we_e <= 1'b0; lb_we_o <= 1'b0; lb_sh_we_e <= 1'b0; lb_sh_we_o <= 1'b0;
+    end
+
     if (rst) begin
       st <= IDLE;
-      w_ball <= 1'b0;
-      w_sh_en <= 1'b0;
-      lb_we <= 1'b0;
-      lb_sh_we <= 1'b0;
+      a_start <= 1'b0;
+      b_start <= 1'b0;
+      w_ba <= 1'b0; w_bb <= 1'b0; w_sa <= 1'b0; w_sb <= 1'b0;
+      lb_we_e <= 1'b0; lb_we_o <= 1'b0; lb_sh_we_e <= 1'b0; lb_sh_we_o <= 1'b0;
+      overflow <= 4'd0;
+      flush <= 2'd0;
     end
   end
 endmodule

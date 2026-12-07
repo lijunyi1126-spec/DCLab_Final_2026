@@ -33,7 +33,7 @@ module tb_aim;
     .clk, .rst, .mouse_valid(1'b0), .dx(8'sd0), .dy(8'sd0), .buttons(8'd0), .power_valid(1'b0), .power_mm_s(16'd0),
     .game_moving, .game_reset(1'b0), .hold(1'b0), .in_hand(1'b0), .aim_bump(1'b0),
     .box_mode(1'b1), .box_engage(engage), .aim_valid, .aim_delta, .aim_zero(zero), .aim_step_cw(step_cw), .aim_step_ccw(step_ccw), .box_ok(ok_p),
-    .box_tip_set(1'b0), .box_tip_a(18'sd0), .box_tip_b(18'sd0), .shot_mm_s,
+    .box_tip_set(1'b0), .box_tip_a(18'sd0), .box_tip_b(18'sd0), .b_min(-18'sd52429), .shot_mm_s,
     .place_move(), .place_dx(), .place_dy(), .place_confirm(), .in_aim, .measuring, .pending_click, .psi, .hit_a, .hit_b,
     .aim_version, .shot_valid, .shot, .replay_request(replay), .view_top(vt)
   );

@@ -171,12 +171,20 @@ module snooker_core
   logic signed [7:0] place_dx, place_dy;
   logic auto_psi_valid, user_aim_act;
   logic [31:0] auto_psi;
+  // Lowest tip height allowed with a cushion close behind the cue ball (rtl/tip_limit.sv).
+  logic cam_aim_ok;
+  logic signed [17:0] cam_aim_cos, cam_aim_sin, tip_b_min;
+  logic signed [31:0] cam_cue_x, cam_cue_y;
+  tip_limit u_tip_limit (
+    .clk, .rst, .aim_ok(cam_aim_ok), .aim_cos(cam_aim_cos), .aim_sin(cam_aim_sin),
+    .cue_x(cam_cue_x), .cue_y(cam_cue_y), .b_min(tip_b_min)
+  );
   cue_controller #(.DOUBLE_CLICK_CYCLES(DOUBLE_CLICK_CYCLES), .POWER_TIMEOUT_CYCLES(POWER_TIMEOUT_CYCLES)) u_cue (
     .clk, .rst, .mouse_valid, .dx(mouse_dx), .dy(mouse_dy), .buttons, .power_valid(cue_power_valid), .power_mm_s(cue_power),
     .game_moving, .game_reset, .hold(ref_turn != 2'd0), .in_hand(ref_turn == 2'd1), .aim_bump,
     .box_mode, .box_engage, .aim_valid, .aim_delta, .aim_zero, .box_ok(box_press[4]),
     .aim_step_cw(view_press[3]), .aim_step_ccw(view_press[2]), .box_tip_set, .box_tip_a, .box_tip_b,
-    .auto_psi_valid, .auto_psi, .user_aim_act,
+    .auto_psi_valid, .auto_psi, .user_aim_act, .b_min(tip_b_min),
     .shot_mm_s,
     .place_move, .place_dx, .place_dy, .place_confirm, .in_aim, .measuring, .pending_click, .psi, .hit_a, .hit_b, .aim_version,
     .shot_valid, .shot(shot_cue), .replay_request, .view_top(cue_view_top)
@@ -189,7 +197,7 @@ module snooker_core
   assign view_top = cue_view_top ^ view_flip;
   spin_select #(.TICK_CYCLES(BOX_TICK_CYCLES)) u_spin (
     .clk, .rst, .hold_up(box_level[0]), .hold_dn(box_level[1]), .hold_lt(box_level[2]), .hold_rt(box_level[3]),
-    .lock(!in_aim || box_level[5]), .clear(game_reset || shot_valid), .spin_x, .spin_y, .hit_a(box_tip_a), .hit_b(box_tip_b),
+    .lock(!in_aim || box_level[5]), .clear(game_reset || shot_valid), .y_min(tip_b_min), .clamp_en(in_aim), .spin_x, .spin_y, .hit_a(box_tip_a), .hit_b(box_tip_b),
     .changed(box_tip_set)
   );
   assign shot_fire = shot_valid;
@@ -320,6 +328,7 @@ module snooker_core
     .clk, .rst, .game_reset, .start(proj_start), .done(proj_done), .commit_tick,
     .view_top(view_top || ref_turn == 2'd1), .in_aim, .user_aim_act, .psi,
     .auto_psi_valid, .auto_psi,
+    .aim_ok(cam_aim_ok), .aim_cos(cam_aim_cos), .aim_sin(cam_aim_sin), .cue_pos_x(cam_cue_x), .cue_pos_y(cam_cue_y),
     .rd_ball(cam_rd_ball), .rd_x(rd0_x), .rd_y(rd0_y), .rd_active(rd0_active),
     .c_req(c_req[1]), .c_a(c_a[1]), .c_b(c_b[1]), .c_rot(c_rot[1]), .c_done(c_done[1]),
     .c_mag, .c_ux, .c_uy, .c_ang,
@@ -343,14 +352,15 @@ module snooker_core
   );
 
   logic slot_busy;
-  logic lb_we, lb_sh_we;
-  logic [10:0] lb_x;
-  logic [35:0] lb_data;
-  logic [2:0]  lb_sh;
+  logic [9:0]  lb_xp;
+  logic        lb_we_e, lb_we_o, lb_sh_we_e, lb_sh_we_o;
+  logic [35:0] lb_data_e, lb_data_o;
+  logic [2:0]  lb_sh_e, lb_sh_o;
 
   ball_slots #(.K_SLOTS(8)) u_slots (
-    .clk, .rst, .start(line_tick && ENABLE_RENDER), .top(d_top), .next_v, .ln_f_mm, .proj_rd_addr, .proj_rd_data, .order(d_order), .count(d_count), .busy(slot_busy),
-    .lb_we, .lb_sh_we, .lb_x, .lb_data, .lb_sh, .overflow(slot_overflow)
+    .clk, .rst, .start(line_tick && ENABLE_RENDER), .stop(line_load), .top(d_top), .next_v, .ln_f_mm, .proj_rd_addr, .proj_rd_data, .order(d_order), .count(d_count), .busy(slot_busy),
+    .lb_xp, .lb_we_e, .lb_we_o, .lb_sh_we_e, .lb_sh_we_o, .lb_data_e, .lb_data_o, .lb_sh_e, .lb_sh_o,
+    .overflow(slot_overflow)
   );
 
   // ---------------- sound: ball-ball and pocket only (GAME bank), rtl/snooker_sfx.v ----------------
@@ -400,7 +410,7 @@ module snooker_core
     .clk, .rst, .ce, .h, .v, .de, .hs, .vs, .line_load, .top(d_top), .aim(d_aim), .hit_a, .hit_b,
     .ln_valid, .ln_t, .ln_w_baulk, .ln_x0, .ln_y0, .ln_dx0, .ln_dy0, .ln_x1, .ln_y1, .ln_dx1, .ln_dy1, .ln_thr_d,
     .ln_sd, .ln_sdd, .ln_sw, .ln_sa, .ln_sda, .seg(d_seg),
-    .lb_we, .lb_sh_we, .lb_x, .lb_data, .lb_sh,
+    .lb_xp, .lb_we_e, .lb_we_o, .lb_sh_we_e, .lb_sh_we_o, .lb_data_e, .lb_data_o, .lb_sh_e, .lb_sh_o,
     .vga_r0(render_r0), .vga_g0(render_g0), .vga_b0(render_b0),
     .vga_r1(render_r1), .vga_g1(render_g1), .vga_b1(render_b1),
     .vga_hs(render_hs), .vga_vs(render_vs),

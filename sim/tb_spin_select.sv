@@ -1,15 +1,16 @@
 // spin_select (continuous): a tap nudges one slow step, holding moves slow then fast, diagonal moves,
 // the tip never leaves the A_MAX circle and slides along it, lock freezes it, clear centres it,
-// hit_a / hit_b signs and the percent outputs.
+// hit_a / hit_b signs and the percent outputs, the y_min floor (cushion behind the cue ball).
 module tb_spin_select;
   localparam int TICK = 10, SLOW = 66, FAST = 393, FAST_AFTER = 5, AMAX = 52429;
   logic clk = 0, rst = 1;
   always #5 clk = ~clk;
-  logic up = 0, dn = 0, lt = 0, rt = 0, lock = 0, clear = 0, changed;
+  logic up = 0, dn = 0, lt = 0, rt = 0, lock = 0, clear = 0, clamp_en = 1, changed;
+  logic signed [17:0] ymin = -18'sd52429;
   logic signed [7:0] sx, sy;
   logic signed [17:0] ha, hb;
   spin_select #(.TICK_CYCLES(TICK), .SLOW_STEP(SLOW), .FAST_STEP(FAST), .FAST_AFTER_TICKS(FAST_AFTER), .A_MAX_Q16(AMAX)) dut (
-    .clk, .rst, .hold_up(up), .hold_dn(dn), .hold_lt(lt), .hold_rt(rt), .lock, .clear,
+    .clk, .rst, .hold_up(up), .hold_dn(dn), .hold_lt(lt), .hold_rt(rt), .lock, .clear, .y_min(ymin), .clamp_en,
     .spin_x(sx), .spin_y(sy), .hit_a(ha), .hit_b(hb), .changed
   );
   wire signed [17:0] x = -ha;
@@ -81,6 +82,25 @@ module tb_spin_select;
     check(x == y && x < 0 && sx == sy && sx < 0, "down-left diagonal");
     check(hb == y && ha == -x, "hit_b = y (draw is negative b)");
     check(steps_other == 0, "every move was a slow or fast step");
+    // Floor: the down key stops at y_min; a raised floor pulls the tip up, even while locked.
+    clear = 1; cyc(1); clear = 0; cyc(2);
+    ymin = -18'sd19661;                            // -0.3
+    dn = 1; cyc(200 * TICK); dn = 0; cyc(5);
+    check(y == -19661 && x == 0, "down key stops at y_min");
+    lock = 1;
+    ymin = -18'sd6554;                             // -0.1
+    cyc(20);
+    check(y == -6554 && hb == -6554, "raised floor pulls the tip up while locked");
+    lock = 0;
+    ymin = 18'sd0;
+    clamp_en = 0;
+    cyc(20);
+    check(y == -6554, "no pull-up while clamp_en is off");
+    clamp_en = 1;
+    cyc(20);
+    check(y == 0 && sy == 0, "floor at the centre: no draw");
+    up = 1; cyc(30 * TICK); up = 0; cyc(5);
+    check(y > 0, "follow is still free");
     $display("TB_SPIN_SELECT_DONE errors=%0d", errors);
     $finish;
   end
