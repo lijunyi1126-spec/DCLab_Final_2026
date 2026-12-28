@@ -75,7 +75,7 @@ module cue_controller #(
   endfunction
   localparam logic signed [31:0] V_MIN = 32'sd21850;      // 0.01 m/s
   localparam logic signed [31:0] V_MAX = 32'sd15291733;   // 7 m/s
-  localparam int V_SCALE = 2185;                          // mm/s to velocity format
+  localparam int V_SCALE = 3278;                          // mm/s to velocity format x1.5 (2026-12-25: was 2185 = x1, so a soft push gives a usable shot)
 
   typedef enum logic [1:0] { AIM, MEASURE, MOVING } st_t;
   st_t st;

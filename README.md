@@ -76,6 +76,11 @@ SET and RST are on JB10 / JB9 (swapped from the original plan) to match how the 
 - `SW0` on: LEDs / 7-segment show the cue-box page (see `rtl/board_status.sv`): LED5 armed, LED6 clutch, LED7 view, LED8–15 buttons; display `state  spin_x  spin_y`, the tip in percent of the ball radius (−80..80, right / up positive).
 - Every shot sends `SHOT v=<mm/s> ang=<0..65535> sx=<±percent> sy=<±percent> view=<0|1>` on the board UART at 115200. `pc_mouse.py` shows and logs it (the COM port can only be opened by one program).
 - Build: `vivado -mode batch -source scripts/build_cuebox.tcl` → `build_cuebox/snooker_cuebox.bit`; set `OUT=<folder>` to build elsewhere (the continuous-tip build is `build_spin/`). No bitstream is written if timing fails.
+- Match mode (two players, snooker rules in `rtl/referee.sv`): `SW6` on. Flipping `SW6` restarts the game in the selected mode; RST / `BTNU` restart in the mode `SW6` selects. In match mode the cue box also does:
+  - ball in hand (top view): direction keys move the cue ball (200 mm/s), MID places it;
+  - after a foul (the other player decides): MID = play on from here, DOWN = the player who fouled plays again;
+  - free ball: MID of the second five-way key (Pmod JC) nominates the next colour.
+  The PC UART commands (`pc_mouse.py`) still work.
 - `rtl/btn_repeat.sv` (auto-repeat) is no longer used by the design since the tip became continuous; it is kept with its testbench.
 
 ## Turntable aim (mouse on the USB HOST port)

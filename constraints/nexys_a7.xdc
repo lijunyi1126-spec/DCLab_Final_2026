@@ -28,6 +28,7 @@ set_property -dict { PACKAGE_PIN M13 IOSTANDARD LVCMOS33 } [get_ports {SW[2]}]
 set_property -dict { PACKAGE_PIN R15 IOSTANDARD LVCMOS33 } [get_ports {SW[3]}]
 set_property -dict { PACKAGE_PIN R17 IOSTANDARD LVCMOS33 } [get_ports {SW[4]}]
 set_property -dict { PACKAGE_PIN T18 IOSTANDARD LVCMOS33 } [get_ports {SW[5]}]
+set_property -dict { PACKAGE_PIN U18 IOSTANDARD LVCMOS33 } [get_ports {SW[6]}]
 
 # Second five-way key on Pmod JC (Master XDC: JC1 K1, JC2 F6, JC3 J2, JC4 G6, JC7 E7); its SET / RST are not wired
 set_property -dict { PACKAGE_PIN K1  IOSTANDARD LVCMOS33 PULLUP true } [get_ports {JC[0]}]

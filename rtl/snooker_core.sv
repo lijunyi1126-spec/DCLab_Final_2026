@@ -13,7 +13,7 @@ module snooker_core
   parameter int BOX_DEBOUNCE_CYCLES = CLK_HZ / 50,
   parameter int BOX_TICK_CYCLES = CLK_HZ / 100,
   parameter int PS2_INIT_MS = 500,
-  parameter logic [31:0] AIM_GAIN_INIT = 32'd48909      // 1/2.5 of 122272 (1000 DPI estimate)
+  parameter logic [31:0] AIM_GAIN_INIT = 32'd97818      // 0.8 x 122272 (1000 DPI estimate); 2026-12-25: was 48909, user wanted more sensitivity
 ) (
   input  logic clk,
   input  logic rst,
@@ -30,13 +30,14 @@ module snooker_core
   output logic [15:0] gate_mm_s,
   input  logic btn_view,
   input  logic btn_reset,
+  input  logic match_sw,                // 1: match (two players, snooker rules), 0: practice. Flipping it restarts.
   // Cue box, raw active-low pins: [0] up [1] down [2] left [3] right [4] OK [5] clutch [6] view [7] reset
   input  logic [7:0] box_n,
   input  logic box_mode,                // 1: box mouse turns the aim, clutch freezes it (cue_controller)
   output logic [7:0] box_level,         // debounced, 1 = held
   // Second five-way key (Pmod JC), raw active-low: [0] up [1] down [2] left [3] right [4] MID.
-  //   Left / right turn the aim by 90 degrees; up / down / MID are for the replay (not in this version)
-  //   and only shown on the LEDs. Its SET / RST are not used (not wired).
+  //   Left / right turn the aim by 90 degrees; MID nominates the free ball in match mode;
+  //   up / down are only shown on the LEDs. Its SET / RST are not used (not wired).
   input  logic [4:0] view_n,
   output logic [4:0] view_level,
   output logic signed [7:0] spin_x,
@@ -122,11 +123,13 @@ module snooker_core
   wire [15:0] cue_power = gate_valid ? gate_mm_s : power;
 
   // Board buttons: synchronise and take the rising edge.
-  logic [2:0] view_sync, reset_sync;
+  logic [2:0] view_sync, reset_sync, match_sync;
   always_ff @(posedge clk) begin
     view_sync <= {view_sync[1:0], btn_view};
     reset_sync <= {reset_sync[1:0], btn_reset};
+    match_sync <= rst ? {3{match_sw}} : {match_sync[1:0], match_sw};
   end
+  wire match_flip = match_sync[1] != match_sync[2];
   // Cue box buttons.
   logic [7:0] box_press, box_rel;
   btn_debounce #(.N(8), .DEBOUNCE_CYCLES(BOX_DEBOUNCE_CYCLES)) u_box_db (
@@ -157,7 +160,9 @@ module snooker_core
   );
   wire box_engage = box_level[5] || aim_cal;
 
-  wire btn_reset_edge = (reset_sync[1] && !reset_sync[2]) || box_press[7];
+  // Restart button, cue-box RST or the match switch: restart in the mode the switch selects.
+  wire btn_reset_edge = (reset_sync[1] && !reset_sync[2]) || box_press[7] || match_flip;
+  wire [1:0] board_mode = match_sync[1] ? 2'd2 : 2'd1;
   wire btn_view_edge = (view_sync[1] && !view_sync[2]) || box_press[6];
   wire game_reset = uart_reset || btn_reset_edge;
 
@@ -168,6 +173,28 @@ module snooker_core
   shot_t shot_cue;
   logic [1:0] ref_turn;
   logic place_move, place_confirm, aim_bump;
+  // Match controls on the cue box (the PC UART commands still work):
+  //   ball in hand (turn 1): direction keys move the cue ball (top view), OK places it;
+  //   after a foul (turn 2): OK = play on from here, down = the player who fouled plays again;
+  //   free ball (turn 0): second five-way key MID = nominate the next colour.
+  logic box_place_move, box_place_ok, box_cmd_play, box_cmd_again, box_free_next;
+  logic signed [7:0] box_place_dx, box_place_dy;
+  logic [$clog2(BOX_TICK_CYCLES + 1)-1:0] place_tick;
+  always_ff @(posedge clk) begin
+    box_place_move <= 1'b0;
+    if (rst || ref_turn != 2'd1) place_tick <= '0;
+    else if (place_tick == BOX_TICK_CYCLES - 1) begin
+      place_tick <= '0;
+      // one unit = 2 mm in the referee, 100 ticks/s: 200 mm/s
+      box_place_dx <= 8'(box_level[3]) - 8'(box_level[2]);
+      box_place_dy <= 8'(box_level[0]) - 8'(box_level[1]);
+      box_place_move <= |box_level[3:0];
+    end else place_tick <= place_tick + 1'b1;
+  end
+  assign box_place_ok  = box_press[4] && ref_turn == 2'd1;
+  assign box_cmd_play  = box_press[4] && ref_turn == 2'd2;
+  assign box_cmd_again = box_press[1] && ref_turn == 2'd2;
+  assign box_free_next = view_press[4] && ref_turn == 2'd0;
   logic signed [7:0] place_dx, place_dy;
   logic auto_psi_valid, user_aim_act;
   logic [31:0] auto_psi;
@@ -296,10 +323,12 @@ module snooker_core
   logic [3:0] foul_pts;
   logic [4:0] free_id;
   referee u_ref (
-    .clk, .rst, .game_reset, .reset_mode(btn_reset_edge ? 2'd0 : reset_mode),
+    .clk, .rst, .game_reset, .reset_mode(btn_reset_edge ? board_mode : reset_mode),
     .start(ref_start), .done(ref_done), .shot_fired, .moving(moving[0]), .shot_active,
     .ev_valid, .ev_type, .ev_bank(phys_ev_bank), .ev_a, .ev_b,
-    .cmd_play, .cmd_again, .cmd_free_next, .place_move, .place_dx, .place_dy, .place_confirm,
+    .cmd_play(cmd_play || box_cmd_play), .cmd_again(cmd_again || box_cmd_again), .cmd_free_next(cmd_free_next || box_free_next),
+    .place_move(place_move || box_place_move), .place_dx(box_place_move ? box_place_dx : place_dx),
+    .place_dy(box_place_move ? box_place_dy : place_dy), .place_confirm(place_confirm || box_place_ok),
     .reading(ref_reading), .rd_ball(ref_rd_ball), .rd_x(rd0_x), .rd_y(rd0_y), .rd_active(rd0_active),
     .wr_en(ref_wr_en), .wr_ball(ref_wr_ball), .wr_field(ref_wr_field), .wr_data(ref_wr_data),
     .c_req(c_req[3]), .c_a(c_a[3]), .c_b(c_b[3]), .c_done(c_done[3]), .c_mag, .c_ux, .c_uy,
@@ -327,6 +356,7 @@ module snooker_core
     // Ball in hand is placed from above (doc 2.2).
     .clk, .rst, .game_reset, .start(proj_start), .done(proj_done), .commit_tick,
     .view_top(view_top || ref_turn == 2'd1), .in_aim, .user_aim_act, .psi,
+    .ev_valid, .ev_type, .ev_bank(phys_ev_bank), .ev_a, .ev_b,
     .auto_psi_valid, .auto_psi,
     .aim_ok(cam_aim_ok), .aim_cos(cam_aim_cos), .aim_sin(cam_aim_sin), .cue_pos_x(cam_cue_x), .cue_pos_y(cam_cue_y),
     .rd_ball(cam_rd_ball), .rd_x(rd0_x), .rd_y(rd0_y), .rd_active(rd0_active),

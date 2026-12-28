@@ -3,7 +3,9 @@
 Sounds (tuned against a real snooker recording, GoPro POV, 12 shots):
   ball-ball click : 1-2 ms noise burst shaped by 4 low-Q resonators (1.6/2.1/2.6/3.4 kHz),
                     ~92% of energy in 1-5 kHz, loudness and brightness follow impact speed.
-  pocket          : jaw knock + 270 Hz thud + rolling rumble (~0.5 s) + second knock at 0.5 s.
+  pocket          : soft 220 Hz thock (~7 ms attack, no sharp knock) + rolling rumble in the pocket (~0.4 s)
+                    + a softer second thud at 0.5 s. 2026-12-25: retuned, the old sharp knock + noise burst
+                    sounded like a gunshot on the board.
 
 Every sample (48 kHz) the RTL computes all new register values from the OLD values
 (pure synchronous update). This model does exactly the same, in the same integer math:
@@ -38,26 +40,26 @@ C["R1_A1"], C["R1_A2"] = _res(2100, 0.0022)
 C["R2_A1"], C["R2_A2"] = _res(2600, 0.0020)
 C["R3_A1"], C["R3_A2"] = _res(1600, 0.0018)
 C["R4_A1"], C["R4_A2"] = _res(3400, 0.0018)
-C["R5_A1"], C["R5_A2"] = _res(270, 0.10)
+C["R5_A1"], C["R5_A2"] = _res(220, 0.08)    # 2026-12-25: was 270 Hz / 0.10 s
 C["R1_G"], C["R2_G"], C["R3_G"], C["R4_G"] = 65536, 58982, 22938, 16384
 C["R5_G"] = 3500
 # envelopes (Q0.16, floor decay)
 C["K_CLICK"] = _k(0.0003)    # click burst ~1.5 ms to -20 dB
-C["K_THUD"] = _k(0.006)      # pocket thud excitation
-C["K_RA"] = _k(0.22)         # rumble slow decay (~0.2 s)
-C["K_RB"] = _k(0.005)        # rumble attack (ra - rb)
+C["K_THUD"] = _k(0.010)      # pocket thud excitation; 2026-12-25: was 0.006
+C["K_RA"] = _k(0.30)         # rumble slow decay; 2026-12-25: was 0.22
+C["K_RB"] = _k(0.04)         # rumble attack (ra - rb); 2026-12-25: was 0.005, the fast onset added to the bang
 # hit amplitude = AMP_FLOOR + vel*AMP_SLOPE/256   (vel 0..255)
 C["AMP_FLOOR"] = 3277        # 0.05
 C["AMP_SLOPE"] = 59000       # 0.90
 C["MIN_VEL"] = 4             # ignore tiny / resting contacts
-C["KNOCK1_AMP"] = 4000       # click added when a ball drops (jaw knock); was 10000, sounded like a gunshot on the board
-C["KNOCK2_AMP"] = 2000       # click of the 2nd knock; was 5000
-C["THUD2_AMP"] = 39321       # 0.6 * full, 2nd thud
+C["KNOCK1_AMP"] = 0           # jaw knock when a ball drops; 2026-12-25: was 4000 (before that 10000), still read as a gunshot
+C["KNOCK2_AMP"] = 0          # click of the 2nd knock; 2026-12-25: was 2000 (before that 5000)
+C["THUD2_AMP"] = 20000       # 2nd thud (ball settles in the net); 2026-12-25: was 39321
 C["KNOCK_DELAY"] = 24000     # samples (0.5 s)
 # output mix gains (Q2.16, 18-bit signed)
 C["GC"] = 531               # click chain
-C["GT"] = 165              # thud resonator; was 133, carries the pocket now that the knock is softer
-C["GTL"] = 2800              # thud low-passed noise (~1 kHz); was 5917, the instant full-level burst was the "bang"
+C["GT"] = 65                # thud resonator; 2026-12-25: was 165 (before that 133)
+C["GTL"] = 1200             # thud low-passed noise (~1 kHz); 2026-12-25: was 2800 (before that 5917)
 C["GR"] = 3800               # rumble; was 3492
 
 for k, v in C.items():

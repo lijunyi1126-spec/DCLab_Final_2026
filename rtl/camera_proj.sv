@@ -6,6 +6,9 @@
 //    scans all active object balls to find the closest one to the cue ball, auto-sets psi toward it,
 //    and smoothly orbits + zooms in (polar interpolation of distance & angle around the cue ball)
 //    until reaching BACK = 560 mm. Immediately yields if the player moves the mouse/aim.
+//  - Shot camera (2026-12-25): after the cue ball's first contact the camera turns to the object ball it hit
+//    (to see it run to the pocket); when that ball drops or after OBJ_FRAMES it turns back to the cue ball.
+//    The view direction is eased toward its target (1/8 of the angle per frame), so the switch is smooth.
 //  - Unified single-mechanism white prediction line: computes exact geometric raycast distance to
 //    all 4 cushions and all 12 object balls every frame in vblank (eliminating the 400 mm stub).
 module camera_proj
@@ -22,6 +25,12 @@ module camera_proj
   input  logic in_aim,
   input  logic user_aim_act,
   input  logic [31:0] psi,
+  // physics events, for the first ball the cue ball touches
+  input  logic ev_valid,
+  input  ev_t  ev_type,
+  input  logic ev_bank,
+  input  logic [4:0] ev_a,
+  input  logic [4:0] ev_b,
   output logic auto_psi_valid,
   output logic [31:0] auto_psi,
   // For tip_limit: cos / sin of psi (valid while aim_ok) and the cue ball position read each frame.
@@ -78,12 +87,13 @@ module camera_proj
   localparam logic signed [31:0] TRACK_MIN  = 32'sd5397000;     // 50 mm * K (CORDIC gain 1.647), Q16
   localparam logic signed [31:0] RAY_MAX    = 32'sd262144000;   // 4000 mm
   localparam logic [23:0]        DIAM_Q4_SQ = 24'd705600;       // (52.5 * 16)^2 = 840^2
+  localparam logic [7:0]         OBJ_FRAMES = 8'd150;           // follow the object ball at most 2.5 s
 
   typedef enum logic [5:0] {
     IDLE, ROT,
     NB_CUE, NB_SCAN, NB_M1, NB_M2, NB_CMP, NB_ANG, NB_CUR, NB_DIST,
     TR_STEP, TR_ROT, TR_CX, TR_CY,
-    TRK, CAM0, CAM1, CAM2, CAM3, CAM4,
+    TRK, TRK_RD, TRK2, CAM0, CAM1, CAM2, CAM3, CAM4,
     RAY_X, RAY_DIV, RAY_Y,
     AFTER_ROT, BALL,
     RAY_B0, RAY_B1, RAY_B2, RAY_B3, RAY_BCK, RAY_SQRT,
@@ -121,6 +131,27 @@ module camera_proj
   logic [4:0] k, ins;
   logic signed [24:0] uc_wide;
   logic signed [17:0] scale;
+
+  // Shot camera: first object ball, then the cue ball; eased view angle
+  logic obj_has;
+  logic [4:0] obj_ball;
+  logic [7:0] obj_cnt;
+  logic [31:0] trk_ang;
+  wire follow_obj = obj_has && obj_cnt < OBJ_FRAMES;
+  always_ff @(posedge clk) begin
+    if (rst || game_reset || in_aim) begin
+      obj_has <= 1'b0;
+      obj_cnt <= '0;
+    end else begin
+      if (ev_valid && !ev_bank && ev_type == EV_BALL && !obj_has && (ev_a == 5'd0 || ev_b == 5'd0)) begin
+        obj_has <= 1'b1;
+        obj_ball <= (ev_a == 5'd0) ? ev_b : ev_a;
+        obj_cnt <= '0;
+      end else if (obj_has && start && st == IDLE && obj_cnt != 8'hFF) begin
+        obj_cnt <= obj_cnt + 8'd1;
+      end
+    end
+  end
 
   // Smooth polar camera transition state (Option A)
   logic prev_aim, trans_active, trans_cancel;
@@ -189,6 +220,7 @@ module camera_proj
 
     unique case (st)
       IDLE: if (start) begin
+        if (in_aim) trk_ang <= psi;     // the shot starts looking along the aim
         top <= view_top;
         aim <= in_aim;
         prev_aim <= in_aim;
@@ -381,6 +413,9 @@ module camera_proj
           low_c <= aim_c;
           low_s <= aim_s;
           do_mul(BACK, aim_c, CAM1);
+        end else if (!top && follow_obj) begin
+          k <= obj_ball;
+          st <= TRK_RD;
         end else if (!top && rd_active) begin
           c_a <= rd_x - low_cx;
           c_b <= rd_y - low_cy;
@@ -391,12 +426,36 @@ module camera_proj
           st <= CAM3;
         end
       end
+      TRK_RD: begin
+        // object ball still on the table: look at it; potted: look at the cue ball again
+        k <= 5'd0;
+        c_a <= (rd_active ? rd_x : cue_x) - low_cx;
+        c_b <= (rd_active ? rd_y : cue_y) - low_cy;
+        c_rot <= 1'b0;
+        c_req <= 1'b1;
+        st <= TRK;
+      end
       TRK: if (c_done) begin
+        logic signed [31:0] d_ang;
+        logic [31:0] nxt;
         c_req <= 1'b0;
         if (c_mag > TRACK_MIN) begin
-          low_c <= c_ux;
-          low_s <= c_uy;
+          d_ang = $signed(c_ang - trk_ang);
+          nxt = (d_ang > -32'sd8 * 32'sd1048576 && d_ang < 32'sd8 * 32'sd1048576) ? c_ang : trk_ang + 32'(d_ang >>> 3);
+          trk_ang <= nxt;
+          c_a <= nxt;
+          c_b <= '0;
+          c_rot <= 1'b1;
+          c_req <= 1'b1;
+          st <= TRK2;
+        end else begin
+          st <= CAM3;
         end
+      end
+      TRK2: if (c_done) begin
+        c_req <= 1'b0;
+        low_c <= c_ux;
+        low_s <= c_uy;
         st <= CAM3;
       end
       CAM1: begin

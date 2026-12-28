@@ -37,7 +37,7 @@ def bam(deg):
 # Table in doc section 1.10; EB_HALF stores (1+e_b)/2 and EC1 stores 1+e_c.
 PARAMS = dict(
     KS=round(0.20 * G_DT2),
-    KR=round(0.010 * G_DT2),
+    KR=round(0.006 * G_DT2),   # 2026-12-25: was 0.010, cloth felt too sticky
     KZ=round(0.03 * G_DT2),
     EB_HALF=round((1 + 0.94) / 2 * 65536),
     MU_B=round(0.03 * 65536),
