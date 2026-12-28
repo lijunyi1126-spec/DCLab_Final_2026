@@ -13,7 +13,7 @@ module top_nexys (
   // SW1: the PC UART mouse acts as the turntable mouse   SW2: turntable mouse axis X instead of Y (default Y)
   // SW3: invert the turntable direction                  SW4: aim calibration page
   // SW5 (with SW0): LED8-12 show the second five-way key (Pmod JC) instead of the first
-  input  logic [5:0] SW,
+  input  logic [6:0] SW,       // SW6: match mode (two players, snooker rules); flipping it restarts the game
   // Second five-way key on Pmod JC, active low: [0] JC1 up [1] JC2 down [2] JC3 left (aim +90)
   //   [3] JC4 right (aim -90) [4] JC7 MID. Its SET / RST are not wired; JC8-10 unused.
   input  logic [4:0] JC,
@@ -62,7 +62,7 @@ module top_nexys (
   logic shot_fire, view_top;
   logic [31:0] shot_psi;
   logic [15:0] shot_mm_s;
-  logic [5:0] sw_s1, sw_s2;
+  logic [6:0] sw_s1, sw_s2;
   logic [4:0] view_level;
   always_ff @(posedge clk) begin
     sw_s1 <= SW;
@@ -103,7 +103,7 @@ module top_nexys (
 
   snooker_core #(.CLK_HZ(74_250_000), .UART_CLKS_PER_BIT(645),
                  .DOUBLE_CLICK_CYCLES(30_800_000), .POWER_TIMEOUT_CYCLES(1_237_500_000)) u_core (
-    .clk, .rst, .pix_clk, .pix_rst, .uart_rx(UART_TXD_IN), .btn_view(BTNC && !cal), .btn_reset(BTNU && !cal),
+    .clk, .rst, .pix_clk, .pix_rst, .uart_rx(UART_TXD_IN), .btn_view(BTNC && !cal), .btn_reset(BTNU && !cal), .match_sw(sw_s2[6]),
     .gate_a(JA[0]), .gate_b(JA[1]),
     .box_n(JB), .view_n(JC), .view_level, .box_mode(sw_s2[1]), .box_level, .spin_x, .spin_y, .shot_fire, .shot_psi, .shot_mm_s,
     .ps2_clk_i(PS2_CLK), .ps2_data_i(PS2_DATA), .ps2_clk_oe, .ps2_data_oe, .ps2_ok,

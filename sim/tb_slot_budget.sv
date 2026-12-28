@@ -11,7 +11,7 @@ module tb_slot_budget;
   logic hs, vs;
 
   snooker_core #(.CLK_HZ(74_250_000), .UART_CLKS_PER_BIT(645), .PS2_INIT_MS(1)) dut (
-    .clk, .rst, .pix_clk, .pix_rst(rst), .uart_rx(1'b1), .btn_view(1'b0), .btn_reset(1'b0),
+    .clk, .rst, .pix_clk, .pix_rst(rst), .uart_rx(1'b1), .btn_view(1'b0), .btn_reset(1'b0), .match_sw(1'b0),
     .gate_a(1'b1), .gate_b(1'b1), .gate_a_ok(), .gate_b_ok(), .gate_armed(), .gate_running(),
     .gate_valid(), .gate_mm_s(),
     .box_n(8'hFF), .view_n(5'h1F), .view_level(), .box_mode(1'b1), .box_level(), .spin_x(), .spin_y(),

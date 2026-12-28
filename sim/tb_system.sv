@@ -5,7 +5,8 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
   import snooker_pkg::*;
 
   localparam int CPB = 8;
-  logic clk = 0, pix_clk = 0, rst = 1, uart = 1, btn_view = 0, btn_reset = 0;
+  logic clk = 0, pix_clk = 0, rst = 1, uart = 1, btn_view = 0, btn_reset = 0, match_sw = 0;
+  logic [7:0] box_n = 8'hFF;
   always #7.692307692 clk = ~clk;
   always #6.734006734 pix_clk = ~pix_clk;
 
@@ -23,7 +24,7 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
 
   snooker_core #(.UART_CLKS_PER_BIT(CPB), .DOUBLE_CLICK_CYCLES(100000), .POWER_TIMEOUT_CYCLES(50000000),
                  .ENABLE_RENDER(RENDER)) dut (
-    .clk, .rst, .pix_clk, .pix_rst(rst), .uart_rx(uart), .btn_view, .btn_reset, .gate_a(1'b1), .gate_b(1'b1), .box_n(8'hFF), .view_n(5'h1F), .box_mode(1'b0),
+    .clk, .rst, .pix_clk, .pix_rst(rst), .uart_rx(uart), .btn_view, .btn_reset, .match_sw, .gate_a(1'b1), .gate_b(1'b1), .box_n, .view_n(5'h1F), .box_mode(1'b0),
     .ps2_clk_i(1'b1), .ps2_data_i(1'b1), .aim_axis_y(1'b0), .aim_invert(1'b0), .aim_cal(1'b0), .aim_zero(1'b0), .vga_r(r), .vga_g(g), .vga_b(b), .vga_hs(hs), .vga_vs(vs),
     .score, .view_top, .in_aim, .measuring, .game_moving, .pred_valid, .replay_request,
     .ev_valid, .ev_type, .ev_a, .ev_b, .ev_strength,
@@ -114,8 +115,8 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
     while (cnt < 1280 * 720) begin
       @(negedge clk);
       if (dut.render_de) begin
-        $fdisplay(fd, "%h%h%h", dut.render_r, dut.render_g, dut.render_b);
-        if (^{dut.render_r, dut.render_g, dut.render_b} === 1'bx) unknown_pixels++;
+        $fdisplay(fd, "%h%h%h", dut.render_r0, dut.render_g0, dut.render_b0);
+        if (^{dut.render_r0, dut.render_g0, dut.render_b0} === 1'bx) unknown_pixels++;
         cnt++;
       end
     end
@@ -162,7 +163,7 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
   end
 
   always @(posedge clk) if (ev_valid && !dut.phys_ev_bank && ev_type == EV_POCKET)
-    $display("[%0t] GAME pocket ball=%0d cue_x=%0d cue_y=%0d", $time, ev_a, dut.u_phys.x[0][0], dut.u_phys.y[0][0]);
+    $display("[%0t] GAME pocket ball=%0d cue_x=%0d cue_y=%0d", $time, ev_a, dut.u_phys.x_dbg[0][0], dut.u_phys.y_dbg[0][0]);
   always @(posedge clk) if (dut.u_game.cmd_valid && !dut.u_game.cmd_bank && dut.u_game.cmd == CMD_RESPOT)
     $display("[%0t] GAME respot", $time);
 
@@ -190,18 +191,18 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
              dut.u_game.pred_seg2.cy, dut.u_game.pred_seg2.len);
 
     check("prediction left the GAME bank untouched",
-          dut.u_phys.x[0][0] == snooker_gen_pkg::INIT_X[0] && dut.u_phys.y[0][0] == snooker_gen_pkg::INIT_Y[0] &&
-          dut.u_phys.vx[0][0] == 0 && dut.u_phys.x[0][6] == snooker_gen_pkg::INIT_X[6]);
-    check("prediction did move its own bank", dut.u_phys.x[1][0] != snooker_gen_pkg::INIT_X[0]);
+          dut.u_phys.x_dbg[0][0] == snooker_gen_pkg::INIT_X[0] && dut.u_phys.y_dbg[0][0] == snooker_gen_pkg::INIT_Y[0] &&
+          dut.u_phys.vx[0][0] == 0 && dut.u_phys.x_dbg[0][6] == snooker_gen_pkg::INIT_X[6]);
+    check("prediction did move its own bank", dut.u_phys.x_dbg[1][0] != snooker_gen_pkg::INIT_X[0]);
 
     // View key toggles the camera without touching the physics.
-    gx0 = dut.u_phys.x[0][0];
+    gx0 = dut.u_phys.x_dbg[0][0];
     mouse(0, 0, 8'b100);
     mouse(0, 0, 8'b000);
     wait_frames(2);
     check("first frame has no unknown pixels", unknown_pixels == 0);
     check("view switched to top", view_top);
-    check("view switch leaves the game state alone", gx0 == dut.u_phys.x[0][0]);
+    check("view switch leaves the game state alone", gx0 == dut.u_phys.x_dbg[0][0]);
     if (!QUICK) capture("f2_top_aim");
     if (QUICK) begin
       // Right-edge projection regression: the ball centre must retain x > 1024 px in Q4.
@@ -372,8 +373,8 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
 
     // The shot parameters must reach the physics: final position exact against tools/snooker_ref.py.
     check("pot shot: cue ball ends exactly as in the reference model",
-          dut.u_phys.x[0][0] == 32'sd214579503 && dut.u_phys.y[0][0] == 32'sd97203284);
-    $display("after pot shot: cue x=%0d y=%0d", dut.u_phys.x[0][0], dut.u_phys.y[0][0]);
+          dut.u_phys.x_dbg[0][0] == 32'sd214579503 && dut.u_phys.y_dbg[0][0] == 32'sd97203284);
+    $display("after pot shot: cue x=%0d y=%0d", dut.u_phys.x_dbg[0][0], dut.u_phys.y_dbg[0][0]);
 
     // A very light shot with side spin: speeds below 0.01 m/s are raised to the floor.
     mouse(-20, 0, 8'b10010);
@@ -384,7 +385,7 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
     mouse(0, 0, 8'b000);
     repeat (120000) @(posedge clk);
     check("light shot: lock accepted", measuring);
-    gx0 = dut.u_phys.x[0][0];
+    gx0 = dut.u_phys.x_dbg[0][0];
     send_pkt(8'd1, 8'd5, 8'd0, 0, 0, 0);
     repeat (100) @(posedge clk);
     check("light shot: speed raised to the 0.01 m/s floor", dut.u_cue.shot.v0 == 32'sd21850);
@@ -392,9 +393,9 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
     for (int n = 0; n < 60 && game_moving; n++) wait_frames(1);
     check("light shot: stops", !game_moving);
     check("light shot: cue ball ends exactly as in the reference model",
-          dut.u_phys.x[0][0] == 32'sd214581452 && dut.u_phys.y[0][0] == 32'sd97205233);
-    $display("light shot moved %0d/65536 mm in x", dut.u_phys.x[0][0] - gx0);
-    $display("after light shot: cue x=%0d y=%0d score=%0d", dut.u_phys.x[0][0], dut.u_phys.y[0][0], score);
+          dut.u_phys.x_dbg[0][0] == 32'sd214581452 && dut.u_phys.y_dbg[0][0] == 32'sd97205233);
+    $display("light shot moved %0d/65536 mm in x", dut.u_phys.x_dbg[0][0] - gx0);
+    $display("after light shot: cue x=%0d y=%0d score=%0d", dut.u_phys.x_dbg[0][0], dut.u_phys.y_dbg[0][0], score);
     wait_frames(2);
     check("back in aim after the light shot", in_aim);
     if (RENDER) check("slots never overflowed", overflow == 0);
@@ -406,11 +407,11 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
     check("match: ball in hand shows the view from above", dut.d_top);
     check("match: no aiming while the ball is in hand", !in_aim);
     capture("f7_match_hand");
-    gx0 = dut.u_phys.x[0][0];
+    gx0 = dut.u_phys.x_dbg[0][0];
     mouse(10, 0, 8'b010);
     mouse(0, 0, 8'b000);
     repeat (300) @(posedge clk);
-    check("match: the base moves the ball in hand", dut.u_phys.x[0][0] == gx0 + 32'sd1310720);
+    check("match: the base moves the ball in hand", dut.u_phys.x_dbg[0][0] == gx0 + 32'sd1310720);
     mouse(0, 0, 8'b001);
     mouse(0, 0, 8'b000);
     wait_frames(2);
@@ -442,6 +443,29 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
     send_pkt(8'd3, 8'd1, 0, 0, 0, 0);
     wait_frames(2);
     check("practice: reset returns to practice mode", !dut.match && dut.ref_turn == 2'd0 && score == 0);
+
+    // Match mode from the board: SW6 restarts in match mode, the cue box places the ball in hand.
+    match_sw = 1;
+    wait_frames(2);
+    check("board match: SW6 restarts in match mode", dut.match && dut.ref_turn == 2'd1);
+    gx0 = dut.u_phys.x_dbg[0][0];
+    box_n[3] = 1'b0;                                  // hold right
+    repeat (dut.BOX_DEBOUNCE_CYCLES + 20 * dut.BOX_TICK_CYCLES) @(posedge clk);
+    box_n[3] = 1'b1;
+    repeat (dut.BOX_DEBOUNCE_CYCLES + 10) @(posedge clk);
+    wait_frames(2);
+    $display("board match: right key moved the ball in hand %0d/65536 mm", dut.u_phys.x_dbg[0][0] - gx0);
+    check("board match: right key moves the ball in hand to +x", dut.u_phys.x_dbg[0][0] > gx0 + 32'sd30 * 65536
+          && dut.u_phys.x_dbg[0][0] < gx0 + 32'sd60 * 65536);
+    box_n[4] = 1'b0;                                  // OK places it
+    repeat (dut.BOX_DEBOUNCE_CYCLES + 10) @(posedge clk);
+    box_n[4] = 1'b1;
+    repeat (dut.BOX_DEBOUNCE_CYCLES + 10) @(posedge clk);
+    wait_frames(2);
+    check("board match: OK places the ball", dut.ref_turn == 2'd0 && in_aim && !measuring);
+    match_sw = 0;
+    wait_frames(2);
+    check("board match: SW6 off returns to practice", !dut.match && dut.ref_turn == 2'd0);
     check("hsync period matches 720p on every line", hs_bad == 0 && hs_seen > 1000);
     check("vsync period is 750 lines per frame", vs_bad == 0 && vs_seen > 5);
     if (RENDER) check("line setup and slots finish before line load", late_lines == 0);

@@ -12,6 +12,9 @@ module tb_cam_trans_ray;
 
   logic start = 0, commit_tick = 0, view_top = 0, in_aim = 1, user_aim_act = 0;
   logic [31:0] psi = 32'd0;
+  logic ev_valid = 0, ev_bank = 0;
+  ev_t ev_type = EV_BALL;
+  logic [4:0] ev_a = 0, ev_b = 0;
   logic done, auto_psi_valid;
   logic [31:0] auto_psi;
 
@@ -48,6 +51,7 @@ module tb_cam_trans_ray;
   camera_proj dut (
     .clk, .rst, .game_reset, .start, .done, .commit_tick,
     .view_top, .in_aim, .user_aim_act, .psi,
+    .ev_valid, .ev_type, .ev_bank, .ev_a, .ev_b,
     .auto_psi_valid, .auto_psi,
     .rd_ball, .rd_x, .rd_y, .rd_active,
     .c_req, .c_a, .c_b, .c_rot, .c_done, .c_mag, .c_ux, .c_uy, .c_ang,
@@ -164,6 +168,50 @@ module tb_cam_trans_ray;
     run_frame(ga, ap);
     if (dut.trans_active != 0 || d_aim != 1) begin $display("FAIL TEST3B user_aim_act did not cancel"); err++; end
     $display("TEST3 user_aim_act cancel: PASS");
+
+    // Test 4: shot camera. Aim +X from cue (800, 400): camera at (240, 400). Cue hits ball 5 at (1240, 1400):
+    // camera turns (eased) to ball 5 = 45 deg; when ball 5 is potted it turns back to the cue ball (0 deg).
+    psi = 32'd0;
+    for (int f = 0; f < 3; f++) run_frame(ga, ap);
+    in_aim = 0;
+    bx[5] = 32'sd1240 * 65536;
+    by[5] = 32'sd1400 * 65536;
+    run_frame(ga, ap);
+    ang_deg = real'(dut.trk_ang) * 360.0 / 4294967296.0;
+    $display("TEST4A before contact: view %.2f deg (expected 0)", ang_deg);
+    if (ang_deg > 0.5 && ang_deg < 359.5) begin $display("FAIL TEST4A"); err++; end
+    @(posedge clk); ev_valid <= 1; ev_type <= EV_BALL; ev_a <= 5'd0; ev_b <= 5'd5;
+    @(posedge clk); ev_valid <= 0;
+    run_frame(ga, ap);
+    ang_deg = real'(dut.trk_ang) * 360.0 / 4294967296.0;
+    $display("TEST4B 1 frame after contact: view %.2f deg (eased, expected ~5.6)", ang_deg);
+    if (ang_deg < 3.0 || ang_deg > 8.0) begin $display("FAIL TEST4B"); err++; end
+    for (int f = 0; f < 60; f++) run_frame(ga, ap);
+    ang_deg = real'(dut.trk_ang) * 360.0 / 4294967296.0;
+    $display("TEST4C following ball 5: view %.2f deg (expected 45), d_cos=%0d d_sin=%0d", ang_deg, d_cos, d_sin);
+    if (ang_deg < 44.5 || ang_deg > 45.5 || d_cos < 46000 || d_cos > 46700 || d_sin < 46000 || d_sin > 46700) begin
+      $display("FAIL TEST4C"); err++;
+    end
+    bact[5] = 1'b0;   // potted
+    for (int f = 0; f < 60; f++) run_frame(ga, ap);
+    ang_deg = real'(dut.trk_ang) * 360.0 / 4294967296.0;
+    $display("TEST4D ball 5 potted: view %.2f deg (expected 0, back on the cue ball)", ang_deg);
+    if (ang_deg > 0.5 && ang_deg < 359.5) begin $display("FAIL TEST4D"); err++; end
+    // Timeout: a ball that is not potted is followed for OBJ_FRAMES only.
+    in_aim = 1; run_frame(ga, ap); @(posedge clk); user_aim_act <= 1'b1; @(posedge clk); user_aim_act <= 1'b0;
+    psi = 32'd0; bx[0] = 32'sd800 * 65536; by[0] = 32'sd400 * 65536;
+    for (int f = 0; f < 3; f++) run_frame(ga, ap);
+    in_aim = 0; bact[5] = 1'b1;
+    @(posedge clk); ev_valid <= 1; ev_a <= 5'd5; ev_b <= 5'd0;
+    @(posedge clk); ev_valid <= 0;
+    for (int f = 0; f < 100; f++) run_frame(ga, ap);
+    ang_deg = real'(dut.trk_ang) * 360.0 / 4294967296.0;
+    $display("TEST4E after 100 frames: view %.2f deg (expected 45)", ang_deg);
+    if (ang_deg < 44.5 || ang_deg > 45.5) begin $display("FAIL TEST4E"); err++; end
+    for (int f = 0; f < 110; f++) run_frame(ga, ap);
+    ang_deg = real'(dut.trk_ang) * 360.0 / 4294967296.0;
+    $display("TEST4F after 210 frames (> OBJ_FRAMES): view %.2f deg (expected 0)", ang_deg);
+    if (ang_deg > 0.5 && ang_deg < 359.5) begin $display("FAIL TEST4F"); err++; end
 
     if (err == 0) $display("ALL_TESTS_PASSED");
     else $display("TESTS_FAILED err=%0d", err);
