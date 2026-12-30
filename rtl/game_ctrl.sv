@@ -1,10 +1,16 @@
 // Frame scheduler, centre-ball prediction (doc 5) and scoring.
 // Priority: GAME physics, then projection, then PREDICT in whatever time is left. PREDICT only runs on
 // bank 1, yields at substep boundaries, and its result replaces the old one only when complete.
+// Replay: the table is copied to bank 1 just before a shot (PREDICT leaves bank 1 alone until the next aim).
+// After the verdict the same shot runs again on bank 1; the physics is exact, so it repeats the shot bit for
+// bit without recording anything. game_moving stays high until the replay ends or is skipped.
 module game_ctrl
   import snooker_pkg::*;
   import snooker_gen_pkg::*;
-(
+#(
+  parameter bit REPLAY = 1'b1,
+  parameter logic [5:0] REPLAY_HOLD = 6'd30   // still frames before and after the replayed shot
+) (
   input  logic clk,
   input  logic rst,
   input  logic frame_tick,
@@ -16,6 +22,8 @@ module game_ctrl
   input  logic [31:0] psi,
   input  logic [15:0] aim_version,
   output logic game_moving,
+  input  logic replay_skip,       // pulse
+  output logic replay_on,
   // physics command port
   output logic cmd_valid,
   output cmd_t cmd,
@@ -68,14 +76,17 @@ module game_ctrl
   localparam logic signed [31:0] V_PRED = 32'sd13107200;   // 6 m/s, 12.5 mm per substep
   localparam logic [15:0] PRED_MAX_SUBSTEPS = 16'd8000;
 
-  typedef enum logic [3:0] {
-    F_RESET, F_RESET_W, F_RESET_W2, F_IDLE, F_WAIT, F_SHOT, F_SHOT_W0, F_SHOT_W1,
+  typedef enum logic [4:0] {
+    F_SNAP, F_SNAP_W0, F_SNAP_W1, F_RSHOT, F_RESET, F_RESET_W, F_RESET_W2, F_IDLE, F_WAIT, F_SHOT, F_SHOT_W0, F_SHOT_W1,
     F_SUB, F_SUB_W0, F_SUB_W1, F_END, F_REF, F_PROJ, F_PROJ_W
   } fst_t;
   fst_t fs;
   logic shot_pending, allow_pred;
   logic [3:0] sub_cnt;
   shot_t shot_latched;
+  logic shot_ran, skip_q, reset_pend, f_bank;
+  logic [1:0] rp_st;     // 0 before the shot, 1 running, 2 after
+  logic [5:0] rp_cnt;
 
   typedef enum logic [3:0] {
     R_IDLE, R_COPY, R_COPY_W, R_SHOT, R_SHOT_W0, R_SHOT_W1, R_SUB, R_SUB_W0, R_SUB_W1, R_CHECK, R_NORM1, R_NORM1L, R_NORM2, R_NORM2L, R_COMMIT
@@ -99,7 +110,7 @@ module game_ctrl
   logic f_cmd_valid;
   cmd_t f_cmd;
 
-  assign game_moving = moving[0] || shot_pending || shot_active || fs == F_SHOT || fs == F_SHOT_W0 || fs == F_SHOT_W1;
+  assign game_moving = moving[0] || shot_pending || shot_active || shot_ran || replay_on || fs == F_SHOT || fs == F_SHOT_W0 || fs == F_SHOT_W1;
   assign rd1_ball = (phase == 2'd0) ? 5'd0 : tgt;
 
   // Physics command mux: PREDICT is only allowed while the frame FSM is idle.
@@ -107,7 +118,7 @@ module game_ctrl
     if (f_cmd_valid) begin
       cmd_valid = 1'b1;
       cmd = f_cmd;
-      cmd_bank = 1'b0;
+      cmd_bank = f_bank;
       shot_out = shot_latched;
     end else begin
       cmd_valid = pr_cmd_valid;
@@ -138,9 +149,14 @@ module game_ctrl
     frame_cnt <= frame_cnt + 32'd1;
     if (fs == F_SUB || fs == F_SUB_W0 || fs == F_SUB_W1) game_cnt <= game_cnt + 32'd1;
 
+    if (replay_on && replay_skip) skip_q <= 1'b1;
+    if (game_reset) reset_pend <= 1'b1;      // the frame FSM may be busy when the pulse comes
+
     unique case (fs)
       F_RESET: begin
         allow_pred <= 1'b0;
+        reset_pend <= 1'b0;
+        f_bank <= 1'b0;
         frame_cnt <= '0;
         if (!busy && rs == R_IDLE) begin
           f_cmd_valid <= 1'b1;
@@ -151,7 +167,7 @@ module game_ctrl
       F_RESET_W: fs <= F_RESET_W2;
       F_RESET_W2: if (!busy) fs <= F_END;
       F_IDLE: begin
-        if (game_reset) begin
+        if (game_reset || reset_pend) begin
           fs <= F_RESET;
         end else if (frame_tick) begin
           allow_pred <= 1'b0;
@@ -164,21 +180,56 @@ module game_ctrl
         // A running PREDICT substep finishes first; its worst case is far below the vblank budget.
         if (!busy && !pr_cmd_valid) begin
           if (shot_pending) begin
-            fs <= F_SHOT;
+            fs <= F_SNAP;          // bank 1 keeps the position before the shot (replay, referee's undo)
             first_pocket_valid <= 1'b0;
           end else if (moving[0]) begin
             sub_cnt <= 4'd0;
+            f_bank <= 1'b0;
             fs <= F_SUB;
+          end else if (replay_on && !skip_q) begin
+            f_bank <= 1'b1;
+            sub_cnt <= 4'd0;
+            fs <= F_END;
+            rp_cnt <= rp_cnt + 6'd1;
+            unique case (rp_st)
+              2'd0: if (rp_cnt == REPLAY_HOLD) begin
+                rp_st <= 2'd1;
+                fs <= F_RSHOT;
+              end
+              2'd1: if (moving[1]) fs <= F_SUB;
+                else begin
+                  rp_st <= 2'd2;
+                  rp_cnt <= 6'd0;
+                end
+              default: if (rp_cnt == REPLAY_HOLD) replay_on <= 1'b0;
+            endcase
           end else begin
+            replay_on <= 1'b0;
             fs <= F_END;
           end
         end
+      end
+      F_SNAP: begin
+        f_cmd_valid <= 1'b1;
+        f_cmd <= CMD_COPY;
+        f_bank <= 1'b1;
+        fs <= F_SNAP_W0;
+      end
+      F_SNAP_W0: fs <= F_SNAP_W1;
+      F_SNAP_W1: if (!busy) fs <= F_SHOT;
+      F_RSHOT: begin
+        f_cmd_valid <= 1'b1;
+        f_cmd <= CMD_SHOT;
+        f_bank <= 1'b1;
+        fs <= F_SHOT_W0;
       end
       F_SHOT: begin
         f_cmd_valid <= 1'b1;
         f_cmd <= CMD_SHOT;
         shot_pending <= 1'b0;
         shot_fired <= 1'b1;
+        shot_ran <= REPLAY;
+        f_bank <= 1'b0;
         fs <= F_SHOT_W0;
       end
       F_SHOT_W0: fs <= F_SHOT_W1;
@@ -205,7 +256,16 @@ module game_ctrl
         ref_start <= 1'b1;
         fs <= F_REF;
       end
-      F_REF: if (ref_done) fs <= F_PROJ;
+      F_REF: if (ref_done) begin
+        fs <= F_PROJ;
+        if (shot_ran && !shot_active) begin   // verdict given: show the shot again
+          shot_ran <= 1'b0;
+          replay_on <= 1'b1;
+          skip_q <= 1'b0;
+          rp_st <= 2'd0;
+          rp_cnt <= 6'd0;
+        end
+      end
       F_PROJ: begin
         proj_start <= 1'b1;
         fs <= F_PROJ_W;
@@ -227,7 +287,14 @@ module game_ctrl
       frame_cycles_max <= '0;
       frame_cnt <= '0;
       game_cnt <= '0;
+      shot_ran <= 1'b0;
+      replay_on <= 1'b0;
+      skip_q <= 1'b0;
+      reset_pend <= 1'b0;
+      f_bank <= 1'b0;
     end else if (game_reset) begin
+      shot_ran <= 1'b0;
+      replay_on <= 1'b0;
       shot_pending <= 1'b0;
       first_pocket_valid <= 1'b0;
     end
@@ -279,14 +346,17 @@ module game_ctrl
           rs <= R_COPY;
         end
       end
-      R_COPY: if (allow_pred && !busy && fs == F_IDLE) begin
+      // A shot was fired meanwhile: bank 1 now holds its starting position for the replay.
+      R_COPY: if (!in_aim || game_moving) rs <= R_IDLE;
+      else if (allow_pred && !busy && fs == F_IDLE) begin
         pr_cmd_valid <= 1'b1;
         pr_cmd <= CMD_COPY;
         pr_shot <= 1'b0;
         rs <= R_COPY_W;
       end
       R_COPY_W: rs <= R_SHOT;
-      R_SHOT: if (allow_pred && !busy && fs == F_IDLE) begin
+      R_SHOT: if (!in_aim || game_moving) rs <= R_IDLE;
+      else if (allow_pred && !busy && fs == F_IDLE) begin
         pr_cmd_valid <= 1'b1;
         pr_cmd <= CMD_SHOT;
         pr_shot <= 1'b1;

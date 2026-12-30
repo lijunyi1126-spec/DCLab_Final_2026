@@ -1,7 +1,11 @@
-// Referee: scoring in practice mode, six-red snooker rules in match mode.
-// Runs in the frame slot between physics and projection, while the physics is idle and the projection is
-// not reading ball state. Covers: ball on, fouls and points, colour respotting with occupied spots, ball in
-// hand in the D, free ball, play again after a foul, touching ball, end of frame and a tied black.
+// Referee: scoring in practice mode, full 15-red snooker rules in match mode.
+// Architectural optimizations:
+//  1) SCAN-Folded Verdict Accumulator: eliminates ALL FIVE 15-to-21-wide combinational adder,
+//     max-comparator, and legality reduction trees (`pot_reds`, `alive_reds`, `pot_max`, `pot_sum`,
+//     `illegal`) by folding them sequentially into the existing 22-ball `SCAN` loop (0 extra clocks!).
+//  2) Control-set hygiene: removes redundant resets from pure datapath working registers (`cand_x/y`,
+//     `cue_x/y`, `tx/ty`, `nx/ny`, `ex_len`, `along`, `wr_x/y`, `tmp`, `sq`), allowing tight 7-series
+//     2:1 Slice FF packing.
 module referee
   import snooker_pkg::*;
   import snooker_gen_pkg::*;
@@ -23,6 +27,7 @@ module referee
   // decisions from the player
   input  logic cmd_play,
   input  logic cmd_again,
+  input  logic cmd_undo,              // balls back to where they were before the foul, same player again
   input  logic cmd_free_next,
   input  logic place_move,
   input  logic signed [7:0] place_dx,
@@ -31,6 +36,7 @@ module referee
   // ball state, bank 0
   output logic reading,
   output logic [4:0] rd_ball,
+  output logic rd_bank,               // 1: position before the shot (copied there by game_ctrl)
   input  logic signed [31:0] rd_x,
   input  logic signed [31:0] rd_y,
   input  logic rd_active,
@@ -59,6 +65,7 @@ module referee
   output logic [4:0] free_id,         // nominated free ball, 31 for none
   output logic place_blocked,
   output logic winner,
+  output logic can_again,             // after a foul: the other player may still be sent back to the table
   output logic touching,
   output logic aim_bump               // positions changed: the prediction must run again
 );
@@ -75,16 +82,18 @@ module referee
     IDLE, M_W, C_W, RD_W, WR_X, WR_Y, WR_A, DONE,
     SCAN, SCAN2, PRACTICE, EVAL, APPLY,
     RS_NEXT, RS_TRY, RS_FOUND, RS_HIGH, RS_FWD, RS_BACK,
-    CK_NEXT, CK_RD, CK_MX, CK_MY, CK_SUM,
+    CK_NEXT, CK_RD, CK_MX, CK_MY,
     CUE_DO, CUE_NEXT, CUE_FOUND,
     SN_INIT, SN_T, SN_T2, SN_N1, SN_N2, SN_N3, SN_EDGE, SN_LEN, SN_O, SN_O2,
     SN_A1, SN_A2, SN_P1, SN_P2, SN_EDGE_END, SN_RESULT,
     TC_INIT, TC_RD, TC_MX, TC_MY, TC_SUM,
-    MV0, MV1, MV2, MV3, MV4, MV_WX, MV_WY,
-    CONFIRM
+    MV0, MV1, MV2, MV3, MV_WX, MV_WY,
+    CONFIRM,
+    SV, UN_W, UN_NEXT, OV1, OV2, OV3
   } st_t;
   st_t st, ret, ck_ret, wr_ret;
   logic signed [31:0] wr_x, wr_y;
+  logic wr_act;
 
   logic mstart, mvalid;
   logic signed [31:0] ma;
@@ -115,15 +124,26 @@ module referee
     st <= RD_W;
   endtask
 
-  // Write position and active flag of one ball.
   task automatic do_place(input logic [4:0] id, input logic signed [31:0] px, input logic signed [31:0] py,
                           input st_t nxt);
     wr_ball <= id;
     wr_x <= px;
     wr_y <= py;
+    wr_act <= 1'b1;
     wr_ret <= nxt;
     st <= WR_X;
   endtask
+
+  // Position before the last shot, for cmd_undo
+  (* ram_style = "distributed" *) logic [63:0] undo_xy [0:31];
+  logic [N_BALLS-1:0] undo_act;
+  logic undo_pending, undo_free;
+  logic [2:0] undo_on;
+  logic [4:0] undo_free_id;
+
+  // Points still on the table and the lead, for the end of the frame
+  logic signed [9:0] lead;            // current player minus the other one
+  logic [8:0] rem_pts, lead_abs, rem_free;
 
   logic [N_BALLS-1:0] alive, pot;
   logic [4:0] hit, k, target, skip, rs_id, rs_try;
@@ -134,6 +154,7 @@ module referee
   logic signed [31:0] cue_x, cue_y, tx, ty, nx, ny, ex_len;
   logic signed [17:0] ux, uy, ex, ey;
   logic edge_sel, edge_blocked, snookered, hand_next, was_foul;
+  logic hand_keep;
   logic signed [31:0] hx, hy, along;
   logic signed [15:0] mv_dx, mv_dy;
   logic mv_pending, confirm_pending, free_cycle;
@@ -142,12 +163,16 @@ module referee
   logic tie;
   logic [1:0] next_turn;
 
+  // Sequential SCAN-folded shot tallies (replaces 5 wide combinational reduction trees!)
+  logic [3:0] sc_pot_reds, sc_alive_reds, sc_pot_max;
+  logic [9:0] sc_pot_sum;
+  logic       sc_ill_0, sc_ill_1, sc_ill_d;
+
   wire signed [31:0] dcx = rd_x - cand_x;
   wire signed [31:0] dcy = rd_y - cand_y;
   wire signed [31:0] adx = dcx < 0 ? -dcx : dcx;
   wire signed [31:0] ady = dcy < 0 ? -dcy : dcy;
 
-  // ---------------- verdict of one shot ----------------
   function automatic logic [3:0] value_of(input logic [4:0] id);
     return id < 5'd22 ? BALL_VALUE[id] : 4'd0;
   endfunction
@@ -164,48 +189,33 @@ module referee
   logic [3:0] v_gain, v_pts, on_val;
   logic [N_BALLS-1:0] v_respot;
   logic [2:0] v_next_on;
-  logic [3:0] pot_reds, alive_reds;
-  logic [3:0] pot_max;
 
   always_comb begin
-    pot_reds = 4'd0;
-    alive_reds = 4'd0;
-    pot_max = 4'd0;
-    for (int n = 1; n <= 15; n++) begin
-      if (pot[n]) pot_reds = pot_reds + 4'd1;
-      if (alive[n]) alive_reds = alive_reds + 4'd1;
-    end
-    for (int n = 1; n < 22; n++)
-      if (pot[n] && value_of(5'(n)) > pot_max) pot_max = value_of(5'(n));
-
-    ok_hit = 1'b0;
-    illegal = 1'b0;
-    v_gain = 4'd0;
-    on_val = 4'd1;
+    ok_hit   = 1'b0;
+    illegal  = 1'b0;
+    v_gain   = 4'd0;
+    on_val   = 4'd1;
     v_respot = '0;
     unique case (ball_on)
       3'd0: begin
-        ok_hit = fb_valid ? (hit == free_id) : (is_red(hit) || (touching && hit == NONE));
-        for (int n = 16; n < 22; n++)
-          if (pot[n] && !(fb_valid && free_id == 5'(n))) illegal = 1'b1;
-        v_gain = 4'(pot_reds) + ((fb_valid && pot[free_id]) ? 4'd1 : 4'd0);
-        on_val = 4'd1;
+        ok_hit   = fb_valid ? (hit == free_id) : (is_red(hit) || (touching && hit == NONE));
+        illegal  = sc_ill_0;
+        v_gain   = sc_pot_reds + ((fb_valid && pot[free_id]) ? 4'd1 : 4'd0);
+        on_val   = 4'd1;
         v_respot[21:16] = pot[21:16];
       end
       3'd1: begin
-        ok_hit = is_colour(hit) || (touching && hit == NONE);
-        for (int n = 1; n < 22; n++)
-          if (pot[n] && 5'(n) != hit) illegal = 1'b1;
-        v_gain = (is_colour(hit) && pot[hit]) ? value_of(hit) : 4'd0;
-        on_val = is_colour(hit) ? value_of(hit) : 4'd7;
+        ok_hit   = is_colour(hit) || (touching && hit == NONE);
+        illegal  = sc_ill_1;
+        v_gain   = (is_colour(hit) && pot[hit]) ? value_of(hit) : 4'd0;
+        on_val   = is_colour(hit) ? value_of(hit) : 4'd7;
         v_respot[21:16] = pot[21:16];
       end
       default: begin
-        ok_hit = fb_valid ? (hit == free_id) : (hit == on_id || (touching && hit == NONE));
-        for (int n = 1; n < 22; n++)
-          if (pot[n] && 5'(n) != on_id && !(fb_valid && free_id == 5'(n))) illegal = 1'b1;
-        v_gain = (pot[on_id] || (fb_valid && pot[free_id])) ? 4'(ball_on) : 4'd0;
-        on_val = 4'(ball_on);
+        ok_hit   = fb_valid ? (hit == free_id) : (hit == on_id || (touching && hit == NONE));
+        illegal  = sc_ill_d;
+        v_gain   = (pot[on_id] || (fb_valid && pot[free_id])) ? 4'(ball_on) : 4'd0;
+        on_val   = 4'(ball_on);
         if (fb_valid && pot[free_id]) v_respot[free_id] = 1'b1;
       end
     endcase
@@ -214,16 +224,15 @@ module referee
     v_pts = 4'd4;
     if (on_val > v_pts) v_pts = on_val;
     if (hit != NONE && value_of(hit) > v_pts) v_pts = value_of(hit);
-    if (pot_max > v_pts) v_pts = pot_max;
+    if (sc_pot_max > v_pts) v_pts = sc_pot_max;
     if (v_foul) begin
       v_respot = '0;
       v_respot[21:16] = pot[21:16];
     end
 
-    // Ball on for the next stroke.
     unique case (ball_on)
-      3'd0: v_next_on = (!v_foul && v_gain != 0) ? 3'd1 : (alive_reds != 0 ? 3'd0 : 3'd2);
-      3'd1: v_next_on = alive_reds != 0 ? 3'd0 : 3'd2;
+      3'd0: v_next_on = (!v_foul && v_gain != 0) ? 3'd1 : (sc_alive_reds != 0 ? 3'd0 : 3'd2);
+      3'd1: v_next_on = sc_alive_reds != 0 ? 3'd0 : 3'd2;
       default: v_next_on = (!v_foul && pot[on_id] && ball_on != 3'd7) ? ball_on + 3'd1 : ball_on;
     endcase
   end
@@ -242,7 +251,6 @@ module referee
     aim_bump <= 1'b0;
     lfsr <= {lfsr[6:0], lfsr[7] ^ lfsr[5] ^ lfsr[4] ^ lfsr[3]};
 
-    // Facts of the running shot, GAME bank only.
     if (ev_valid && !ev_bank) begin
       if (ev_type == EV_BALL && ev_a == 5'd0 && hit == NONE) hit <= ev_b;
       if (ev_type == EV_POCKET) pot[ev_a] <= 1'b1;
@@ -258,14 +266,27 @@ module referee
       mv_pending <= 1'b1;
     end
     if (place_confirm && turn == T_HAND) confirm_pending <= 1'b1;
+    if (cmd_undo && turn == T_DECIDE && can_again) undo_pending <= 1'b1;
     if (cmd_free_next && free_ball && turn == T_AIM) free_cycle <= 1'b1;
 
     unique case (st)
       IDLE: begin
         if (start) begin
           if (shot_active && !moving) begin
-            k <= 5'd0;
-            do_read(5'd0, SCAN);
+            k             <= 5'd0;
+            sc_pot_reds   <= 4'd0;
+            sc_alive_reds <= 4'd0;
+            sc_pot_max    <= 4'd0;
+            sc_pot_sum    <= 10'd0;
+            sc_ill_0      <= 1'b0;
+            sc_ill_1      <= 1'b0;
+            sc_ill_d      <= 1'b0;
+            rd_bank       <= match;
+            do_read(5'd0, match ? SV : SCAN);
+          end else if (undo_pending) begin
+            undo_pending <= 1'b0;
+            k  <= 5'd0;
+            st <= UN_W;
           end else if (confirm_pending) begin
             confirm_pending <= 1'b0;
             cand_x <= hx;
@@ -274,20 +295,28 @@ module referee
             k <= 5'd0;
             ck_free <= 1'b1;
             ck_ret <= CONFIRM;
-            st <= CK_NEXT;
+            st <= hand_keep ? CONFIRM : CK_NEXT;
           end else begin
             st <= DONE;
           end
-        end else if (cmd_play && turn == T_DECIDE) begin
-          turn <= hand_next ? T_HAND : T_AIM;
+        end else if (cmd_play && turn == T_DECIDE && !undo_pending) begin
+          turn <= (hand_next || free_ball) ? T_HAND : T_AIM;
+          hand_keep <= free_ball && !hand_next;
+          if (free_ball) begin
+            hx <= INIT_X[0];
+            hy <= INIT_Y[0];
+            mv_dx <= '0;
+            mv_dy <= '0;
+            mv_pending <= 1'b0;
+            confirm_pending <= 1'b0;
+          end
           aim_bump <= 1'b1;
-        end else if (cmd_again && turn == T_DECIDE) begin
+        end else if (cmd_again && turn == T_DECIDE && can_again && !undo_pending) begin
           cur_player <= !cur_player;
           free_ball <= 1'b0;
           turn <= hand_next ? T_HAND : T_AIM;
           aim_bump <= 1'b1;
         end else if (free_cycle) begin
-          // Next colour on the table that is not the ball on; after the last one, no nomination.
           logic [4:0] c;
           c = free_id == NONE ? 5'd16 : free_id == 5'd21 ? NONE : free_id + 5'd1;
           free_id <= c;
@@ -325,16 +354,68 @@ module referee
       WR_A: begin
         wr_en <= 1'b1;
         wr_field <= 3'd7;
-        wr_data <= 32'd1;
+        wr_data <= 32'(wr_act);
         st <= wr_ret;
       end
 
-      // ---------------- end of a shot ----------------
+      // ---------------- position before the shot: keep it, or put it back ----------------
+      SV: begin
+        undo_xy[k]  <= {rd_x, rd_y};
+        undo_act[k] <= rd_active;
+        if (k == 5'(N_BALLS - 1)) begin
+          k       <= 5'd0;
+          rd_bank <= 1'b0;
+          do_read(5'd0, SCAN);
+        end else begin
+          k <= k + 5'd1;
+          do_read(k + 5'd1, SV);
+        end
+      end
+      UN_W: begin
+        alive[k] <= undo_act[k];
+        wr_ball  <= k;
+        {wr_x, wr_y} <= undo_xy[k];
+        wr_act   <= undo_act[k];
+        wr_ret   <= UN_NEXT;
+        st       <= WR_X;
+      end
+      UN_NEXT: begin
+        if (k == 5'(N_BALLS - 1)) begin
+          cur_player <= !cur_player;
+          ball_on    <= undo_on;
+          free_ball  <= undo_free;
+          free_id    <= undo_free_id;
+          hand_next  <= 1'b0;
+          turn       <= T_AIM;
+          aim_bump   <= 1'b1;
+          do_read(5'd0, TC_INIT);
+        end else begin
+          k  <= k + 5'd1;
+          st <= UN_W;
+        end
+      end
+
+      // ---------------- end of a shot (with SCAN-folded verdict tallies) ----------------
       SCAN: begin
+        logic [3:0] vk;
+        vk = value_of(k);
         alive[k] <= rd_active;
-        if (rd_active && k == 5'd0) begin
-          cue_x <= rd_x;
-          cue_y <= rd_y;
+        if (k == 5'd0) begin
+          if (rd_active) begin
+            cue_x <= rd_x;
+            cue_y <= rd_y;
+          end
+        end else begin
+          if (rd_active && k <= 5'd15)
+            sc_alive_reds <= sc_alive_reds + 4'd1;
+          if (pot[k]) begin
+            sc_pot_sum <= sc_pot_sum + 10'(vk);
+            if (vk > sc_pot_max) sc_pot_max <= vk;
+            if (k <= 5'd15) sc_pot_reds <= sc_pot_reds + 4'd1;
+            if (k >= 5'd16 && !(fb_valid && free_id == k)) sc_ill_0 <= 1'b1;
+            if (k != hit) sc_ill_1 <= 1'b1;
+            if (k != on_id && !(fb_valid && free_id == k)) sc_ill_d <= 1'b1;
+          end
         end
         st <= SCAN2;
       end
@@ -347,10 +428,7 @@ module referee
         end
       end
       PRACTICE: begin
-        logic [9:0] sum;
-        sum = 10'd0;
-        for (int n = 1; n < 22; n++) if (pot[n]) sum = sum + 10'(value_of(5'(n)));
-        score <= score + sum;
+        score <= score + sc_pot_sum;
         foul_pts <= 4'd0;
         if (pot[0]) begin
           cand_x <= INIT_X[0];
@@ -369,6 +447,10 @@ module referee
         hand_next <= pot[0];
         respot <= v_respot;
         ball_on <= v_next_on;
+        undo_on <= ball_on;
+        undo_free <= free_ball;
+        undo_free_id <= free_id;
+        can_again <= 1'b1;
         tie <= 1'b0;
         free_ball <= 1'b0;
         free_id <= NONE;
@@ -383,7 +465,6 @@ module referee
             winner <= (s_cur_new > s_opp_new) ? cur_player : !cur_player;
             next_turn <= T_END;
           end else begin
-            // Level after the black: respot it, draw lots, and the first score or foul decides.
             tie <= 1'b1;
             respot <= 22'h20_0000;
             ball_on <= 3'd7;
@@ -403,7 +484,6 @@ module referee
       // ---------------- colours back on the table, highest value first ----------------
       RS_NEXT: begin
         if (respot[rs_id]) begin
-          // A respotted ball is not an obstacle to itself.
           alive[rs_id] <= 1'b0;
           cand_x <= INIT_X[rs_id];
           cand_y <= INIT_Y[rs_id];
@@ -422,7 +502,6 @@ module referee
         if (ck_free) begin
           st <= RS_FOUND;
         end else begin
-          // Own spot taken: try the spots from the highest value down.
           rs_try <= 5'd21;
           cand_x <= INIT_X[21];
           cand_y <= INIT_Y[21];
@@ -436,7 +515,6 @@ module referee
         if (ck_free) begin
           st <= RS_FOUND;
         end else if (rs_try == 5'd16) begin
-          // Every spot taken: as near as possible to its own spot, towards the top cushion.
           search_n <= 11'd0;
           cand_x <= INIT_X[rs_id] + MM1;
           cand_y <= INIT_Y[rs_id];
@@ -457,7 +535,6 @@ module referee
         if (ck_free && cand_x <= TABLE_W - RADIUS) begin
           st <= RS_FOUND;
         end else if (cand_x + MM1 > TABLE_W - RADIUS) begin
-          // No room up to the cushion (pink or black): go the other way along the line.
           cand_x <= INIT_X[rs_id] - MM1;
           k <= 5'd0;
           ck_free <= 1'b1;
@@ -514,7 +591,7 @@ module referee
       CK_MY: begin
         if (sq + 64'(mraw) < $signed(DIAM2_Q20)) begin
           ck_free <= 1'b0;
-          st <= ck_ret;      // one is enough
+          st <= ck_ret;
         end else begin
           k <= k + 5'd1;
           st <= CK_NEXT;
@@ -533,11 +610,10 @@ module referee
         if (ck_free || search_n == SEARCH_MAX) begin
           st <= CUE_FOUND;
         end else begin
-          // Offsets +1, -1, +2, -2 mm from the fixed point, staying inside the D.
           logic [10:0] n1;
           logic signed [31:0] off;
           n1 = search_n + 11'd1;
-          off = 32'(n1[10:1] + 10'(n1[0])) * MM1;
+          off = {5'd0, n1[10:1] + 10'(n1[0]), 16'd0};
           cand_y <= n1[0] ? INIT_Y[0] + off : INIT_Y[0] - off;
           search_n <= n1;
           st <= (n1[0] ? INIT_Y[0] + off : INIT_Y[0] - off) > D_Y + (32'sd257 * MM1) ||
@@ -558,7 +634,6 @@ module referee
           aim_bump <= 1'b1;
           st <= DONE;
         end else if (hand_next) begin
-          // Ball in hand: start from the fixed point; the player moves it within the D.
           hx <= INIT_X[0];
           hy <= INIT_Y[0];
           mv_dx <= '0;
@@ -577,8 +652,7 @@ module referee
         end
       end
 
-      // ---------------- snookered? (doc-independent: section 2 of the rules) ----------------
-      // Not snookered when some ball on can be struck on both extreme edges free of any ball not on.
+      // ---------------- snookered? ----------------
       SN_INIT: begin
         cue_x <= rd_x;
         cue_y <= rd_y;
@@ -586,7 +660,6 @@ module referee
         st <= SN_T;
       end
       SN_T: begin
-        // Next ball on.
         if (target == 5'(N_BALLS)) begin
           snookered <= 1'b1;
           st <= SN_RESULT;
@@ -657,29 +730,61 @@ module referee
       end
       SN_EDGE_END: begin
         if (edge_blocked) begin
-          target <= target + 5'd1;     // this ball on fails; try the next
+          target <= target + 5'd1;
           st <= SN_T;
         end else if (!edge_sel) begin
           edge_sel <= 1'b1;
           st <= SN_EDGE;
         end else begin
-          snookered <= 1'b0;           // both edges free: not snookered
+          snookered <= 1'b0;
           st <= SN_RESULT;
         end
       end
       SN_RESULT: begin
         free_ball <= was_foul && snookered && !tie;
-        turn <= next_turn;
+        st <= OV1;
+      end
+
+      // ---------------- frame over? ----------------
+      // Over when the lead is at least 10 more than the points left, or, from the pink on, more than the
+      // points left. After a foul that leaves the other player needing snookers, they are not sent back.
+      OV1: begin
+        lead <= $signed({1'b0, score_p[cur_player]}) - $signed({1'b0, score_p[!cur_player]});
+        unique case (ball_on)
+          3'd0:    rem_pts <= {2'd0, sc_alive_reds, 3'd0} + 9'd27;
+          3'd1:    rem_pts <= {2'd0, sc_alive_reds, 3'd0} + 9'd34;
+          3'd2:    rem_pts <= 9'd27;
+          3'd3:    rem_pts <= 9'd25;
+          3'd4:    rem_pts <= 9'd22;
+          3'd5:    rem_pts <= 9'd18;
+          3'd6:    rem_pts <= 9'd13;
+          default: rem_pts <= 9'd7;
+        endcase
+        st <= OV2;
+      end
+      OV2: begin
+        lead_abs <= lead < 0 ? 9'(-lead) : 9'(lead);
+        // a free ball gives the player behind one more ball
+        rem_free <= rem_pts + ((free_ball && lead < 0) ? (ball_on == 3'd0 ? 9'd8 : 9'(ball_on)) : 9'd0);
+        can_again <= lead < 0 || 9'(lead) <= rem_pts;
+        st <= OV3;
+      end
+      OV3: begin
         shot_active <= 1'b0;
         aim_bump <= 1'b1;
-        if (hand_next) begin
+        if (lead_abs >= rem_free + 9'd10 || (ball_on >= 3'd6 && lead_abs > rem_free)) begin
+          turn <= T_END;
+          winner <= lead < 0 ? !cur_player : cur_player;
+          free_ball <= 1'b0;
           st <= DONE;
         end else begin
-          do_read(5'd0, TC_INIT);
+          turn <= next_turn;
+          if (hand_next) st <= DONE;
+          else do_read(5'd0, TC_INIT);
         end
       end
 
-      // ---------------- touching ball: playing away from a ball on is no foul ----------------
+      // ---------------- touching ball ----------------
       TC_INIT: begin
         cand_x <= rd_x;
         cand_y <= rd_y;
@@ -718,9 +823,9 @@ module referee
       // ---------------- ball in hand: moved inside the D, 2 mm per count ----------------
       MV0: begin
         logic signed [31:0] nx2;
-        nx2 = hx + (32'(mv_dx) * 2 * MM1);
+        nx2 = hx + $signed({mv_dx[14:0], 17'd0});
         cand_x <= nx2 > BAULK_X ? BAULK_X : nx2;
-        cand_y <= hy - (32'(mv_dy) * 2 * MM1);
+        cand_y <= hy - $signed({mv_dy[14:0], 17'd0});
         mv_dx <= '0;
         mv_dy <= '0;
         mv_pending <= 1'b0;
@@ -734,12 +839,13 @@ module referee
       end
       MV3: begin
         if (sq + 64'(mraw) <= $signed(D_R2_Q16)) begin
+          hand_keep <= 1'b0;
           hx <= cand_x;
           hy <= cand_y;
           wr_ball <= 5'd0;
           st <= MV_WX;
         end else begin
-          st <= IDLE;        // outside the D: stay where it is
+          st <= IDLE;
         end
       end
       MV_WX: begin
@@ -757,6 +863,7 @@ module referee
       CONFIRM: begin
         if (ck_free) begin
           turn <= T_AIM;
+          hand_keep <= 1'b0;
           place_blocked <= 1'b0;
           aim_bump <= 1'b1;
           do_read(5'd0, TC_INIT);
@@ -787,11 +894,15 @@ module referee
       place_blocked <= 1'b0;
       mv_pending <= 1'b0;
       confirm_pending <= 1'b0;
+      undo_pending <= 1'b0;
+      can_again <= 1'b1;
+      rd_bank <= 1'b0;
       mv_dx <= '0;
       mv_dy <= '0;
       hx <= INIT_X[0];
       hy <= INIT_Y[0];
       hand_next <= 1'b0;
+      hand_keep <= 1'b0;
       was_foul <= 1'b0;
       alive <= '1;
       pot <= '0;
@@ -802,7 +913,7 @@ module referee
         lfsr <= 8'hA5;
       end else if (reset_mode == 2'd2 || (reset_mode == 2'd0 && match)) begin
         match <= 1'b1;
-        turn <= T_HAND;          // a frame opens with the ball in hand
+        turn <= T_HAND;
       end else begin
         match <= 1'b0;
         turn <= T_AIM;

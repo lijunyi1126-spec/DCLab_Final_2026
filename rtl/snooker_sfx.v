@@ -1,21 +1,20 @@
-// snooker_sfx.v - snooker ball-ball click + pocket sound, 48 kHz, PDM output
+// snooker_sfx.v - snooker ball-ball click + pocket sound, 48 kHz, PDM output (2026-12-29 rewrite)
 //
-// Bit-exact with sfx_model.py (golden model). Constants come from sfx_consts.vh, which
-// sfx_model.py generates: change sounds in Python, regenerate, never hand-edit the .vh.
+// Bit-exact with tools/sfx_model.py (golden model), which was fitted to a real recording of a hard
+// long pot. Constants come from sfx_consts.vh: change sounds in Python, regenerate, never hand-edit.
 //
-// Area-optimized TDM architecture: one 48 kHz sample every DIV = CLK_HZ/FS clocks
-// (65 MHz -> 1354 clocks; sim -> 64 clocks). All 29 sample multiplications are time-
-// multiplexed onto a SINGLE signed 25x18 DSP48E1 + shared 45-bit accumulator over
-// 30 cycles, with zero product buffer banks and one shared res_q saturator.
+// Two voices (hit, pot). Each is struck pulses + enveloped noise into second-order resonators ("modes"):
+//     y' = sat24( trunc( (A1*y - A2*yp + G*pulse + H*noise) / 2^16 ) )
+// Both follow the speed; the bounces after a pot and its tail grow with speed squared, so a slow pot is
+// a single soft knock. One shared 25x18 multiplier does every product of a sample in about 60 clocks
+// (a sample is CLK_HZ / 48000 = 1547 clocks at 74.25 MHz; CLK_HZ / FS must be at least 80).
 //
 // Events (any clock, any number per sample; they accumulate and play at the next sample):
-//   hit_stb    : 1-clock pulse per ball-ball collision, with hit_vel = relative normal speed
-//                0..255 (255 = hardest). hit_vel < MIN_VEL is ignored (resting contacts).
-//   pocket_stb : 1-clock pulse when a ball is potted.
+//   hit_stb    : 1-clock pulse per ball-ball collision, hit_vel = relative normal speed 0..255 (255 = 3.8 m/s).
+//   pocket_stb : 1-clock pulse per potted ball, hit_vel = speed of that ball, same scale.
+//   hit_stb and pocket_stb are never high in the same clock (one event port in the physics).
 //
-// Output: pdm_out is a 1st-order sigma-delta bit stream at CLK rate. On the Nexys A7 drive the
-//   AUD_PWM pin open-drain in the TOP module:  assign AUD_PWM = pdm_out ? 1'bz : 1'b0;
-//   and set AUD_SD = 1'b1 to enable the amplifier.
+// pdm_out: 1st-order sigma-delta at CLK rate. Drive AUD_PWM open-drain: pdm_out ? 1'bz : 1'b0, AUD_SD = 1.
 `timescale 1ns/1ps
 module snooker_sfx #(
     parameter integer CLK_HZ = 65_000_000,
@@ -31,16 +30,13 @@ module snooker_sfx #(
     output wire              pdm_out
 );
 `include "sfx_consts.vh"
-
     localparam integer DIV = (CLK_HZ + FS / 2) / FS;
-    localparam integer TDM_START = DIV - 31;
+    localparam [5:0] S_XN = 4 * NM, S_EP = S_XN + 2, S_EN = S_EP + 4, S_TAP = S_EN + 4, S_MIX = S_TAP + 3, S_END = S_MIX + 3;
 
-    // ------------------------------------------------------------ helpers
-    function [15:0] usat16;               // clamp 0..65535 (input is never negative)
+    function [15:0] us16;                 // clamp 0..65535 (input is never negative)
         input [18:0] v;
-        usat16 = (v > 19'd65535) ? 16'hFFFF : v[15:0];
+        us16 = (v > 19'd65535) ? 16'hFFFF : v[15:0];
     endfunction
-
     function [31:0] lfsr32;               // 32 Galois steps, poly 0x80200003
         input [31:0] v;
         integer k;
@@ -50,293 +46,199 @@ module snooker_sfx #(
                 lfsr32 = lfsr32[0] ? ((lfsr32 >> 1) ^ 32'h80200003) : (lfsr32 >> 1);
         end
     endfunction
-
-    function signed [23:0] res_q;         // trunc toward zero of v/2^16, then sat to 24 bits
-        input signed [43:0] v;
-        reg   signed [43:0] q;
-        begin
-            q = (v < 0) ? -((-v) >>> 16) : (v >>> 16);
-            res_q = (q > 44'sd8388607)  ?  24'sd8388607 :
-                    (q < -44'sd8388608) ?  24'sh800000 : q[23:0];
-        end
+    function signed [20:0] sat21;
+        input signed [26:0] v;
+        sat21 = (v > 27'sd1048575) ? 21'sd1048575 : (v < -27'sd1048576) ? 21'sh100000 : v[20:0];
     endfunction
 
-    // ------------------------------------------------------------ sample timing & TDM sequencer
+    // ------------------------------------------------------------ sample timing
     reg [15:0] div_cnt;
-    reg        tdm_run;
-    reg [4:0]  step;
-    wire       ph1 = tdm_run && (step == 5'd30);
-
+    reg        run;
+    reg [5:0]  step;                      // operand select; the product is used two clocks later
+    reg [5:0]  st1, st2;
+    reg        v1, v2;
+    wire       commit = v2 && (st2 == S_END);
     always @(posedge clk) begin
         if (rst) begin
-            div_cnt    <= 16'd0;
-            tdm_run    <= 1'b0;
-            step       <= 5'd0;
-            sample_stb <= 1'b0;
+            div_cnt <= 16'd0; run <= 1'b0; step <= 6'd0; v1 <= 1'b0; v2 <= 1'b0; sample_stb <= 1'b0;
         end else begin
             div_cnt <= (div_cnt == DIV - 1) ? 16'd0 : div_cnt + 16'd1;
-            if (div_cnt == TDM_START) begin
-                tdm_run <= 1'b1;
-                step    <= 5'd0;
-            end else if (tdm_run) begin
-                if (step == 5'd30) tdm_run <= 1'b0;
-                else               step    <= step + 5'd1;
+            if (div_cnt == 16'd0) begin run <= 1'b1; step <= 6'd0; end
+            else if (run) begin
+                if (step == S_END) run <= 1'b0;
+                else               step <= step + 6'd1;
             end
-            sample_stb <= ph1;
+            v1 <= run; v2 <= v1;
+            sample_stb <= commit;
         end
+        st1 <= step; st2 <= st1;
     end
 
-    // ------------------------------------------------------------ hit amplitude pipeline
-    // a = AMP_FLOOR + (vel*AMP_SLOPE >> 8);  b = (a*vel) >> 8     (b drives the bright mode)
-    reg        s1_v, s2_v, s3_v;
-    reg [7:0]  s1_vel, s2_vel;
-    reg [15:0] s2_amp, s3_a, s3_b;
-    (* use_dsp = "yes" *) wire [23:0] vel_x_slope = s1_vel * AMP_SLOPE;
-    (* use_dsp = "yes" *) wire [23:0] amp_x_vel   = s2_amp * s2_vel;
+    // ------------------------------------------------------------ event levels
+    // a = AMP_FLOOR + vel*AMP_SLOPE/256;  b = a*vel/256;  s = a/4 + 3b/4;  h = a/16 + 15b/16
+    reg        h1, h2, h3, h4, p1, p2, p3, p4;
+    reg [7:0]  vel1, vel2;
+    reg [15:0] a2, a3, b3, b4, s4, hh4;
+    (* use_dsp = "yes" *) wire [23:0] vel_x_slope = vel1 * AMP_SLOPE;
+    (* use_dsp = "yes" *) wire [23:0] amp_x_vel   = a2 * vel2;
     always @(posedge clk) begin
-        if (rst) begin
-            s1_v <= 1'b0; s2_v <= 1'b0; s3_v <= 1'b0;
-        end else begin
-            s1_v   <= hit_stb && ({8'd0, hit_vel} >= MIN_VEL);
-            s1_vel <= hit_vel;
-            s2_v   <= s1_v;
-            s2_vel <= s1_vel;
-            s2_amp <= AMP_FLOOR + vel_x_slope[23:8];
-            s3_v   <= s2_v;
-            s3_a   <= s2_amp;
-            s3_b   <= amp_x_vel[23:8];
+        if (rst) {h1, h2, h3, h4, p1, p2, p3, p4} <= 8'd0;
+        else begin
+            h1 <= hit_stb && ({8'd0, hit_vel} >= MIN_VEL); p1 <= pocket_stb;
+            h2 <= h1; h3 <= h2; h4 <= h3; p2 <= p1; p3 <= p2; p4 <= p3;
         end
+        vel1 <= (pocket_stb && hit_vel < POT_MIN[7:0]) ? POT_MIN[7:0] : hit_vel;
+        vel2 <= vel1;
+        a2   <= AMP_FLOOR + vel_x_slope[23:8];
+        a3   <= a2;
+        b3   <= amp_x_vel[23:8];
+        b4   <= b3;
+        s4   <= (a3 >> 2) + b3 - (b3 >> 2);
+        hh4  <= (a3 >> 4) + b3 - (b3 >> 4);
     end
 
-    // ------------------------------------------------------------ pending events
-    reg [15:0] pend_click, pend_bright;
-    reg        pend_pocket;
-    wire [16:0] pc_sum = pend_click  + s3_a;
-    wire [16:0] pb_sum = pend_bright + s3_b;
+    // ------------------------------------------------------------ pending events (consumed at commit)
+    reg [15:0] add0, add1, add2, add3, tail0, tail1, pk0, pk1, pk2;
+    reg        trig0, trig1;
+    wire [15:0] add0_b = commit ? 16'd0 : add0, add1_b = commit ? 16'd0 : add1, add2_b = commit ? 16'd0 : add2;
+    wire [15:0] add3_b = commit ? 16'd0 : add3, tail0_b = commit ? 16'd0 : tail0, tail1_b = commit ? 16'd0 : tail1;
     always @(posedge clk) begin
         if (rst) begin
-            pend_click <= 16'd0; pend_bright <= 16'd0; pend_pocket <= 1'b0;
-        end else if (ph1) begin           // consumed by this sample; new events go to the next
-            pend_click  <= s3_v ? s3_a : 16'd0;
-            pend_bright <= s3_v ? s3_b : 16'd0;
-            pend_pocket <= pocket_stb;
+            add0 <= 0; add1 <= 0; add2 <= 0; add3 <= 0; tail0 <= 0; tail1 <= 0; pk0 <= 0; pk1 <= 0; pk2 <= 0;
+            trig0 <= 1'b0; trig1 <= 1'b0;
         end else begin
-            if (s3_v) begin
-                pend_click  <= pc_sum[16] ? 16'hFFFF : pc_sum[15:0];
-                pend_bright <= pb_sum[16] ? 16'hFFFF : pb_sum[15:0];
-            end
-            if (pocket_stb) pend_pocket <= 1'b1;
+            add0  <= h4 ? us16(add0_b + s4)   : add0_b;
+            add1  <= h4 ? us16(add1_b + hh4)  : add1_b;
+            tail0 <= h4 ? us16(tail0_b + s4)  : tail0_b;
+            add2  <= p4 ? us16(add2_b + s4)   : add2_b;
+            add3  <= p4 ? us16(add3_b + hh4)  : add3_b;
+            tail1 <= p4 ? us16(tail1_b + hh4) : tail1_b;
+            trig0 <= h4 || (trig0 && !commit);
+            trig1 <= p4 || (trig1 && !commit);
+            if (h4) begin pk0 <= s4; pk1 <= hh4; end
+            if (p4) pk2 <= b4;
         end
     end
 
     // ------------------------------------------------------------ state
     reg        [31:0] lfsr;
-    reg        [15:0] e_click, e_bright, e_thud, e_ra, e_rb;   // envelopes, Q0.16
-    reg        [15:0] knock_cnt;
-    reg signed [17:0] w;                                       // rumble wobble, 0..32768
-    reg signed [20:0] r1, r2, t_r, x_r;                        // rumble path
-    reg signed [19:0] x_c, x_b, x_t;                           // excitations
-    reg signed [20:0] t1, t2;                                  // thud low-pass
-    reg signed [23:0] y1, y1p, y2, y2p, y3, y3p, y4, y4p, y5, y5p;
-    reg signed [26:0] l, h;                                    // click post filter
-
-    wire signed [15:0] n1 = lfsr[15:0];
-    wire signed [15:0] n2 = lfsr[31:16];
-
-    // combinational helpers
-    wire signed [16:0] renv  = (e_ra > e_rb) ? $signed({1'b0, e_ra - e_rb}) : 17'sd0;
-    wire signed [27:0] l_m_h = l - h;
-    wire signed [23:0] click = (l_m_h > 28'sd8388607)  ?  24'sd8388607 :
-                               (l_m_h < -28'sd8388608) ?  24'sh800000 : l_m_h[23:0];
-
-    wire signed [16:0] n2x   = {n2[15], n2};
-    wire signed [16:0] a_abs = n2[15] ? -n2x : n2x;            // 0..32768
-    wire signed [18:0] w_d   = a_abs - w;
-    wire signed [19:0] n2s4  = $signed({n2, 4'b0000});
-    wire signed [21:0] r1_d  = n2s4 - r1;
-    wire signed [21:0] r2_d  = r1 - r2;
-    wire signed [21:0] t1_d  = x_t - t1;
-    wire signed [21:0] t2_d  = t1 - t2;
-
-    wire signed [26:0] csum = y1 + y2 + y3 + y4;
-    wire signed [27:0] l_d  = csum - l;
-
-    // ------------------------------------------------------------ single shared 25x18 DSP48E1 + BRAM coef ROM
-    (* rom_style = "block" *) reg signed [17:0] coef_rom [0:31];
-    initial begin
-        coef_rom[0]  = GC;               coef_rom[1]  = GT;
-        coef_rom[2]  = GTL;              coef_rom[3]  = GR;
-        coef_rom[4]  = R1_A1;            coef_rom[5]  = R1_A2;
-        coef_rom[6]  = R1_G;             coef_rom[7]  = R2_A1;
-        coef_rom[8]  = R2_A2;            coef_rom[9]  = R2_G;
-        coef_rom[10] = R3_A1;            coef_rom[11] = R3_A2;
-        coef_rom[12] = R3_G;             coef_rom[13] = R4_A1;
-        coef_rom[14] = R4_A2;            coef_rom[15] = R4_G;
-        coef_rom[16] = R5_A1;            coef_rom[17] = R5_A2;
-        coef_rom[18] = R5_G;             coef_rom[19] = 18'sd0;
-        coef_rom[20] = 18'sd0;           coef_rom[21] = 18'sd0;
-        coef_rom[22] = 18'sd0;           coef_rom[23] = 18'sd0;
-        coef_rom[24] = {2'b00, K_CLICK}; coef_rom[25] = {2'b00, K_CLICK};
-        coef_rom[26] = {2'b00, K_THUD};  coef_rom[27] = {2'b00, K_RA};
-        coef_rom[28] = {2'b00, K_RB};    coef_rom[29] = 18'sd0;
-        coef_rom[30] = 18'sd0;           coef_rom[31] = 18'sd0;
-    end
-    wire [4:0] coef_addr = (div_cnt == TDM_START) ? 5'd0 : (step + 5'd1);
-    reg signed [17:0] coef_q;
-    always @(posedge clk) coef_q <= coef_rom[coef_addr];
-
-    reg  signed [24:0] mul_a;
-    reg  signed [17:0] mul_b;
-    (* use_dsp = "yes" *) reg signed [42:0] mul_p;
-
-    always @(*) begin
-        mul_a = 25'sd0;
-        case (step)
-            5'd0:  mul_a = {{1{click[23]}}, click};
-            5'd1:  mul_a = {{1{y5[23]}}, y5};
-            5'd2:  mul_a = {{4{t2[20]}}, t2};
-            5'd3:  mul_a = {{4{x_r[20]}}, x_r};
-            5'd4:  mul_a = {{1{y1[23]}}, y1};
-            5'd5:  mul_a = {{1{y1p[23]}}, y1p};
-            5'd6:  mul_a = {{5{x_c[19]}}, x_c};
-            5'd7:  mul_a = {{1{y2[23]}}, y2};
-            5'd8:  mul_a = {{1{y2p[23]}}, y2p};
-            5'd9:  mul_a = {{5{x_c[19]}}, x_c};
-            5'd10: mul_a = {{1{y3[23]}}, y3};
-            5'd11: mul_a = {{1{y3p[23]}}, y3p};
-            5'd12: mul_a = {{5{x_c[19]}}, x_c};
-            5'd13: mul_a = {{1{y4[23]}}, y4};
-            5'd14: mul_a = {{1{y4p[23]}}, y4p};
-            5'd15: mul_a = {{5{x_b[19]}}, x_b};
-            5'd16: mul_a = {{1{y5[23]}}, y5};
-            5'd17: mul_a = {{1{y5p[23]}}, y5p};
-            5'd18: mul_a = {{5{x_t[19]}}, x_t};
-            5'd19: mul_a = {{4{t_r[20]}}, t_r};
-            5'd20: mul_a = {{4{r2[20]}}, r2};
-            5'd21: mul_a = {{9{n1[15]}}, n1};
-            5'd22: mul_a = {{9{n1[15]}}, n1};
-            5'd23: mul_a = {{9{n1[15]}}, n1};
-            5'd24: mul_a = {9'd0, e_click};
-            5'd25: mul_a = {9'd0, e_bright};
-            5'd26: mul_a = {9'd0, e_thud};
-            5'd27: mul_a = {9'd0, e_ra};
-            5'd28: mul_a = {9'd0, e_rb};
-            default: mul_a = 25'sd0;
-        endcase
-        case (step)
-            5'd19: mul_b = w;
-            5'd20: mul_b = {{1{renv[16]}}, renv};
-            5'd21: mul_b = {2'b00, e_click};
-            5'd22: mul_b = {2'b00, e_bright};
-            5'd23: mul_b = {2'b00, e_thud};
-            default: mul_b = coef_q;
-        endcase
-    end
-
+    reg signed [23:0] y [0:NM-1], yp [0:NM-1];
+    reg        [15:0] e0, e1, e2, e3, ra0, rb0, ra1, rb1;     // pulse and noise envelopes, Q0.16
+    reg signed [18:0] xn0, xn1;
+    reg        [10:0] cnt0, cnt1;                             // samples since the last event, for the bounces
+    reg        [15:0] tap0, tap1;
     always @(posedge clk) begin
-        if (tdm_run) mul_p <= mul_a * mul_b;
+        tap0 <= ({5'd0, cnt0} == TH3) ? CH3 : ({5'd0, cnt0} == TH2) ? CH2 : ({5'd0, cnt0} == TH1) ? CH1 : 16'd0;
+        tap1 <= ({5'd0, cnt1} == TP3) ? CP3 : ({5'd0, cnt1} == TP2) ? CP2 : ({5'd0, cnt1} == TP1) ? CP1 : 16'd0;
     end
 
-    // ------------------------------------------------------------ shared accumulator & saturator
+    // ------------------------------------------------------------ shared multiplier: operands, product
+    wire [3:0]  mi   = step[5:2];
+    wire        mpot = (mi >= NH);
+    wire        mhard = HARD[mi];
+    wire [15:0] e_sel = mpot ? (mhard ? e3 : e2) : (mhard ? e1 : e0);
+    wire [15:0] env0 = (ra0 > rb0) ? ra0 - rb0 : 16'd0, env1 = (ra1 > rb1) ? ra1 - rb1 : 16'd0;
+    reg signed [26:0] sumh, sump;
+    reg signed [20:0] mixh, mixp;
+    reg signed [24:0] ma;
+    reg signed [17:0] mb;
+    (* use_dsp = "yes" *) reg signed [42:0] mp;
+    always @(posedge clk) begin
+        ma <= 25'sd0;
+        mb <= 18'sd0;
+        if (step < S_XN) begin
+            case (step[1:0])
+                2'd0: ma <= y[mi];
+                2'd1: ma <= yp[mi];
+                2'd2: ma <= {7'd0, e_sel, 2'b00};
+                default: ma <= mpot ? xn1 : xn0;
+            endcase
+            mb <= coef(step);
+        end else case (step)
+            S_XN:        begin ma <= {9'd0, env0}; mb <= $signed(lfsr[15:0]); end
+            S_XN + 6'd1: begin ma <= {9'd0, env1}; mb <= $signed(lfsr[15:0]); end
+            S_EP:        begin ma <= {9'd0, e0};   mb <= {2'b00, K_HP}; end
+            S_EP + 6'd1: begin ma <= {9'd0, e1};   mb <= {2'b00, K_HP}; end
+            S_EP + 6'd2: begin ma <= {9'd0, e2};   mb <= {2'b00, K_PP}; end
+            S_EP + 6'd3: begin ma <= {9'd0, e3};   mb <= {2'b00, K_PP}; end
+            S_EN:        begin ma <= {9'd0, ra0};  mb <= {2'b00, K_HT}; end
+            S_EN + 6'd1: begin ma <= {9'd0, rb0};  mb <= {2'b00, K_HA}; end
+            S_EN + 6'd2: begin ma <= {9'd0, ra1};  mb <= {2'b00, K_PT}; end
+            S_EN + 6'd3: begin ma <= {9'd0, rb1};  mb <= {2'b00, K_PA}; end
+            S_TAP:        begin ma <= {9'd0, pk0}; mb <= {2'b00, tap0}; end
+            S_TAP + 6'd1: begin ma <= {9'd0, pk1}; mb <= {2'b00, tap0}; end
+            S_TAP + 6'd2: begin ma <= {9'd0, pk2}; mb <= {2'b00, tap1}; end
+            S_MIX + 6'd1: begin ma <= mixh + mixp; mb <= {2'b00, G_MIX}; end
+            default: ;
+        endcase
+        mp <= ma * mb;
+    end
+
+    // ------------------------------------------------------------ results
     reg signed [44:0] acc;
-    reg signed [15:0] sample_next;
-    reg        [15:0] ec_dec, eb_dec, et_dec, era_dec, erb_dec;
-
-    wire signed [44:0] acc_add = acc + {{2{mul_p[42]}}, mul_p};
-    wire signed [44:0] acc_sub = acc - {{2{mul_p[42]}}, mul_p};
-    wire signed [44:0] msh     = acc_add >>> 16;
-    wire signed [15:0] out_sat = (msh > 45'sd32767)  ?  16'sd32767 :
-                                 (msh < -45'sd32768) ?  16'sh8000 : msh[15:0];
-    wire signed [23:0] res_out = res_q(acc_add[43:0]);
-
-    wire        knock2    = (knock_cnt == 16'd1);
-    wire [17:0] add_click = pend_click + (pend_pocket ? KNOCK1_AMP : 16'd0)
-                                       + (knock2      ? KNOCK2_AMP : 16'd0);
-    wire [17:0] add_thud  = (pend_pocket ? 18'd65535 : 18'd0) + (knock2 ? THUD2_AMP : 16'd0);
-    wire [17:0] add_rum   =  pend_pocket ? 18'd65535 : 18'd0;
-
-    wire [18:0] ec_sum  = ec_dec  + add_click;
-    wire [18:0] eb_sum  = eb_dec  + pend_bright;
-    wire [18:0] et_sum  = et_dec  + add_thud;
-    wire [18:0] era_sum = era_dec + add_rum;
-    wire [18:0] erb_sum = erb_dec + add_rum;
-
+    reg [18:0] ne0, ne1, ne2, ne3, nra0, nrb0, nra1, nrb1;    // next envelopes before the pending events
+    reg signed [18:0] nxn0, nxn1;
+    reg signed [15:0] nout;
+    wire [3:0] wi = st2[5:2];
+    wire signed [44:0] acc4 = acc + mp;
+    wire signed [44:0] accr = acc4[44] ? acc4 + 45'sd65535 : acc4;       // truncate toward zero
+    wire signed [28:0] yq   = accr[44:16];
+    wire signed [23:0] ysat = (yq > 29'sd8388607) ? 24'sd8388607 : (yq < -29'sd8388608) ? 24'sh800000 : yq[23:0];
+    wire signed [42:0] mixr = mp + 43'sd32768;
+    wire signed [26:0] mixs = mixr[42:16];
+    integer k;
     always @(posedge clk) begin
         if (rst) begin
             lfsr <= 32'hACE12468;
-            e_click <= 0; e_bright <= 0; e_thud <= 0; e_ra <= 0; e_rb <= 0;
-            knock_cnt <= 0; w <= 0; r1 <= 0; r2 <= 0; t_r <= 0; x_r <= 0;
-            x_c <= 0; x_b <= 0; x_t <= 0; t1 <= 0; t2 <= 0;
-            y1 <= 0; y1p <= 0; y2 <= 0; y2p <= 0; y3 <= 0; y3p <= 0;
-            y4 <= 0; y4p <= 0; y5 <= 0; y5p <= 0; l <= 0; h <= 0;
-            acc <= 0; sample_next <= 0; sample <= 0;
-            ec_dec <= 0; eb_dec <= 0; et_dec <= 0; era_dec <= 0; erb_dec <= 0;
-        end else if (tdm_run) begin
-            case (step)
-                // Mix: GC*click + GT*y5 + GTL*t2 + GR*x_r + 32768
-                5'd1:  acc <= 45'sd32768 + {{2{mul_p[42]}}, mul_p};
-                5'd2:  acc <= acc_add;
-                5'd3:  acc <= acc_add;
-                5'd4:  begin
-                    sample_next <= out_sat;
-                    l <= l + (l_d   >>> 1);
-                    h <= h + (l_m_h >>> 3);
-                end
-                // Resonator 1
-                5'd5:  acc <= {{2{mul_p[42]}}, mul_p};
-                5'd6:  acc <= acc_sub;
-                5'd7:  begin y1 <= res_out; y1p <= y1; end
-                // Resonator 2
-                5'd8:  acc <= {{2{mul_p[42]}}, mul_p};
-                5'd9:  acc <= acc_sub;
-                5'd10: begin y2 <= res_out; y2p <= y2; end
-                // Resonator 3
-                5'd11: acc <= {{2{mul_p[42]}}, mul_p};
-                5'd12: acc <= acc_sub;
-                5'd13: begin y3 <= res_out; y3p <= y3; end
-                // Resonator 4
-                5'd14: acc <= {{2{mul_p[42]}}, mul_p};
-                5'd15: acc <= acc_sub;
-                5'd16: begin y4 <= res_out; y4p <= y4; end
-                // Resonator 5
-                5'd17: acc <= {{2{mul_p[42]}}, mul_p};
-                5'd18: acc <= acc_sub;
-                5'd19: begin
-                    y5  <= res_out; y5p <= y5;
-                    t1  <= t1 + (t1_d >>> 3);
-                    t2  <= t2 + (t2_d >>> 3);
-                end
-                // Rumble & excitations
-                5'd20: x_r <= mul_p >>> 15;
-                5'd21: begin
-                    t_r <= mul_p >>> 16;
-                    w   <= w  + (w_d  >>> 8);
-                    r1  <= r1 + (r1_d >>> 2);
-                    r2  <= r2 + (r2_d >>> 2);
-                end
-                5'd22: x_c <= mul_p >>> 12;
-                5'd23: x_b <= mul_p >>> 12;
-                5'd24: x_t <= mul_p >>> 12;
-                // Envelope decays
-                5'd25: ec_dec  <= mul_p[31:16];
-                5'd26: eb_dec  <= mul_p[31:16];
-                5'd27: et_dec  <= mul_p[31:16];
-                5'd28: era_dec <= mul_p[31:16];
-                5'd29: erb_dec <= mul_p[31:16];
-                // Final commit (ph1)
-                5'd30: begin
-                    lfsr <= lfsr32(lfsr);
-                    if (pend_pocket)          knock_cnt <= KNOCK_DELAY;
-                    else if (knock_cnt != 0)  knock_cnt <= knock_cnt - 16'd1;
-                    e_click  <= usat16(ec_sum);
-                    e_bright <= usat16(eb_sum);
-                    e_thud   <= usat16(et_sum);
-                    e_ra     <= usat16(era_sum);
-                    e_rb     <= usat16(erb_sum);
-                    sample   <= sample_next;
-                end
-                default: ;
-            endcase
+            for (k = 0; k < NM; k = k + 1) begin y[k] <= 24'sd0; yp[k] <= 24'sd0; end
+            e0 <= 0; e1 <= 0; e2 <= 0; e3 <= 0; ra0 <= 0; rb0 <= 0; ra1 <= 0; rb1 <= 0;
+            xn0 <= 0; xn1 <= 0; cnt0 <= 0; cnt1 <= 0; acc <= 0; sumh <= 0; sump <= 0; mixh <= 0; mixp <= 0;
+            sample <= 0; nout <= 0; nxn0 <= 0; nxn1 <= 0;
+            ne0 <= 0; ne1 <= 0; ne2 <= 0; ne3 <= 0; nra0 <= 0; nrb0 <= 0; nra1 <= 0; nrb1 <= 0;
+        end else begin
+            // the mix uses the old y values: add them up as they are read
+            if (run && step == 6'd0) begin sumh <= y[0]; sump <= 27'sd0; end
+            else if (run && step < S_XN && step[1:0] == 2'd0) begin
+                if (mpot) sump <= sump + y[mi]; else sumh <= sumh + y[mi];
+            end
+            mixh <= sat21(sumh); mixp <= sat21(sump);
+            if (v2) begin
+                if (st2 < S_XN) begin
+                    case (st2[1:0])
+                        2'd0: acc <= mp;
+                        2'd1: acc <= acc - mp;
+                        2'd2: acc <= acc4;
+                        default: begin yp[wi] <= y[wi]; y[wi] <= ysat; end
+                    endcase
+                end else case (st2)
+                    S_XN:        nxn0 <= mp >>> 13;
+                    S_XN + 6'd1: nxn1 <= mp >>> 13;
+                    S_EP:        ne0  <= {3'd0, mp[31:16]};
+                    S_EP + 6'd1: ne1  <= {3'd0, mp[31:16]};
+                    S_EP + 6'd2: ne2  <= {3'd0, mp[31:16]};
+                    S_EP + 6'd3: ne3  <= {3'd0, mp[31:16]};
+                    S_EN:        nra0 <= {3'd0, mp[31:16]};
+                    S_EN + 6'd1: nrb0 <= {3'd0, mp[31:16]};
+                    S_EN + 6'd2: nra1 <= {3'd0, mp[31:16]};
+                    S_EN + 6'd3: nrb1 <= {3'd0, mp[31:16]};
+                    S_TAP:        ne0 <= ne0 + mp[31:16];
+                    S_TAP + 6'd1: ne1 <= ne1 + mp[31:16];
+                    S_TAP + 6'd2: begin ne2 <= ne2 + mp[31:16]; ne3 <= ne3 + mp[31:16]; end
+                    S_MIX + 6'd1: nout <= (mixs > 27'sd32767) ? 16'sd32767 : (mixs < -27'sd32768) ? 16'sh8000 : mixs[15:0];
+                    S_END: begin
+                        e0  <= us16(ne0 + add0);   e1  <= us16(ne1 + add1);
+                        e2  <= us16(ne2 + add2);   e3  <= us16(ne3 + add3);
+                        ra0 <= us16(nra0 + tail0); rb0 <= us16(nrb0 + tail0);
+                        ra1 <= us16(nra1 + tail1); rb1 <= us16(nrb1 + tail1);
+                        xn0 <= nxn0; xn1 <= nxn1;
+                        cnt0 <= trig0 ? 11'd1 : (cnt0 != 11'd0) ? cnt0 + 11'd1 : 11'd0;
+                        cnt1 <= trig1 ? 11'd1 + {4'd0, lfsr[22:16]} : (cnt1 != 11'd0) ? cnt1 + 11'd1 : 11'd0;
+                        lfsr   <= lfsr32(lfsr);
+                        sample <= nout;
+                    end
+                    default: ;
+                endcase
+            end
         end
     end
 
@@ -347,5 +249,4 @@ module snooker_sfx #(
         else     sd_acc <= {1'b0, sd_acc[15:0]} + {1'b0, ~sample[15], sample[14:0]};
     end
     assign pdm_out = sd_acc[16];
-
 endmodule

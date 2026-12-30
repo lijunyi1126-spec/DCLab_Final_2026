@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Generate rtl/gen/rom_pocket.mem (32768 x 2b = 2 RAMB36, 2mm pocket solid() LUT
-with power-of-2 +128 shifted addressing -> zero adders/comparators in bg_sample)."""
+"""Generate quadrant-packed rtl/gen/rom_pocket.mem (16384 x 2b = 1 RAMB36 per TDP pair)
+and rtl/gen/rom_ring.mem (16384 x 1b = 1 RAMB18):
+  2'b00: Corner Q00 (ux in 0..127,  uy in 0..127)
+  2'b01: Corner Q01 (ux in 128..255, uy in 0..127)
+  2'b10: Corner Q10 (ux in 0..127,  uy in 128..255)  [Corner Q11 is always S_CLOTH, 0 ROM needed!]
+  2'b11: Middle pocket folded by symmetry am = |ux - 1912| in 0..127, uy in 0..127
+"""
 import os
 import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PKG_PATH = os.path.join(ROOT, "rtl", "gen", "snooker_gen_pkg.sv")
 OUT_PATH = os.path.join(ROOT, "rtl", "gen", "rom_pocket.mem")
+RING_PATH = os.path.join(ROOT, "rtl", "gen", "rom_ring.mem")
 
 S_NONE, S_CUSHION, S_WOOD, S_CLOTH = 0, 1, 2, 3
 
@@ -70,33 +76,36 @@ def golden_solid(x, y):
     return S_WOOD
 
 
-# 32768 x 2b (15-bit address, ux = fx + 128, uy = fy + 128):
-# - Corner pocket (addr[14] = 0): ux in [0..255] (fx in [-128..127]), uy in [0..255] (fy in [-128..127])
-#   addr = {1'b0, uy[7:1], ux[7:1]}
-# - Middle pocket (addr[14:13] = 2'b10): ux in [1792..2047] (fx in [1664..1919]), uy in [0..127] (fy in [-128..-1])
-#   addr = {2'b10, uy[6:1], ux[7:1]}
-rom = [0] * 32768
-ring_rom = [0] * 32768
+rom = [0] * 16384
+ring_rom = [0] * 16384
 
-for cy in range(128):
-    fy = cy * 2 - 128
-    for cx in range(128):
-        fx = cx * 2 - 128
-        rom[(cy << 7) | cx] = golden_solid(fx, fy)
-        ring_rom[(cy << 7) | cx] = golden_ring(fx, fy)
+# Quadrants 0, 1, 2: Corner pocket (ux[7], uy[7]) in {(0,0), (1,0), (0,1)}
+for qy in range(2):
+    for qx in range(2):
+        if qx == 1 and qy == 1:
+            continue
+        q = (qy << 1) | qx
+        for cy in range(64):
+            fy = (qy * 128 + cy * 2) - 128
+            for cx in range(64):
+                fx = (qx * 128 + cx * 2) - 128
+                idx = (q << 12) | (cy << 6) | cx
+                rom[idx] = golden_solid(fx, fy)
+                ring_rom[idx] = golden_ring(fx, fy)
 
+# Quadrant 3: Middle pocket folded by symmetry am = |x - 1784| in 0..126, fy in -128..-2
 for my in range(64):
     fy = my * 2 - 128
-    for mx in range(128):
-        fx = 1792 + mx * 2 - 128  # 1664..1918
-        rom[(2 << 13) | (my << 7) | mx] = golden_solid(fx, fy)
-        ring_rom[(2 << 13) | (my << 7) | mx] = golden_ring(fx, fy)
+    for mx in range(64):
+        x = 1784 + mx * 2
+        idx = (3 << 12) | (my << 6) | mx
+        rom[idx] = golden_solid(x, fy)
+        ring_rom[idx] = golden_ring(x, fy)
 
 with open(OUT_PATH, "w", newline="\n") as f:
     for v in rom:
         f.write(f"{v:x}\n")
 
-RING_PATH = os.path.join(ROOT, "rtl", "gen", "rom_ring.mem")
 with open(RING_PATH, "w", newline="\n") as f:
     for v in ring_rom:
         f.write(f"{v:x}\n")

@@ -48,7 +48,7 @@ module tb_cam_trans_ray;
   logic [6:0] d_my [N_BALLS], d_mcy;
   logic [N_BALLS-1:0] d_mact;
 
-  camera_proj dut (
+  camera_proj dut (.replay(1'b0), 
     .clk, .rst, .game_reset, .start, .done, .commit_tick,
     .view_top, .in_aim, .user_aim_act, .psi,
     .ev_valid, .ev_type, .ev_bank, .ev_a, .ev_b,

@@ -61,7 +61,7 @@ Eight active-low buttons (external pull-ups) on JB1–4 / JB7–10, checked agai
 | `JB[1]` | JB2 | F16 | DWN | tip down (draw) |
 | `JB[2]` | JB3 | G16 | LET | tip left (left side) |
 | `JB[3]` | JB4 | H14 | RHT | tip right (right side) |
-| `JB[4]` | JB7 | E16 | MID | confirm (arm) / press again to cancel |
+| `JB[4]` | JB7 | E16 | MID | match mode only: place the ball in hand, play on after a foul (no confirm key before a shot) |
 | `JB[5]` | JB8 | F13 | clutch | held: turning the box turns the aim; released: aim frozen, tip keys active |
 | `JB[6]` | JB10 | H16 | SET | player view / top view |
 | `JB[7]` | JB9 | G13 | RST | restart the game |
@@ -70,15 +70,17 @@ SET and RST are on JB10 / JB9 (swapped from the original plan) to match how the 
 
 - Buttons are debounced for 20 ms.
 - Holding a direction key moves the tip continuously (every 10 ms): 0.1 ball radius/s for the first 0.4 s (a tap nudges 0.001 radius), then 0.6 radius/s. Two keys move diagonally. The tip stays inside 0.8 ball radius (the existing tip limit) and slides along that edge. The position goes straight into `shot.a` / `shot.b` (Q16 ball radii; positive a = left of the ball).
-- Flow: AIM → MID → ARMED (aim and tip locked, light gates accepted) → ball through the gates → shot → back to AIM when the balls stop. Gates are ignored in AIM.
-- Clutch held: the turntable turns the aim (first-person view follows) and the tip keys are ignored. Released: the aim is frozen and the tip is set with the direction keys. ARMED also freezes the aim.
+- Flow: AIM → ball through the gates → shot with the current aim and tip → back to AIM when the balls stop. There is no confirm key. Gates are ignored while the clutch is held, so hold it when handling the ball near the gates.
+- Clutch held: the turntable turns the aim (first-person view follows) and the tip keys are ignored. Released: the aim is frozen and the tip is set with the direction keys.
 - `SW1` on: the PC UART mouse acts as the turntable mouse (aims while the clutch is held; press `B` in `pc_mouse.py` so it forwards motion continuously). `SW1` off: the original PC mouse controls.
-- `SW0` on: LEDs / 7-segment show the cue-box page (see `rtl/board_status.sv`): LED5 armed, LED6 clutch, LED7 view, LED8–15 buttons; display `state  spin_x  spin_y`, the tip in percent of the ball radius (−80..80, right / up positive).
+- `SW0` on: LEDs / 7-segment show the cue-box page (see `rtl/board_status.sv`): LED5 ready to shoot, LED6 clutch, LED7 view, LED8–15 buttons; display `state  spin_x  spin_y`, the tip in percent of the ball radius (−80..80, right / up positive).
 - Every shot sends `SHOT v=<mm/s> ang=<0..65535> sx=<±percent> sy=<±percent> view=<0|1>` on the board UART at 115200. `pc_mouse.py` shows and logs it (the COM port can only be opened by one program).
 - Build: `vivado -mode batch -source scripts/build_cuebox.tcl` → `build_cuebox/snooker_cuebox.bit`; set `OUT=<folder>` to build elsewhere (the continuous-tip build is `build_spin/`). No bitstream is written if timing fails.
 - Match mode (two players, snooker rules in `rtl/referee.sv`): `SW6` on. Flipping `SW6` restarts the game in the selected mode; RST / `BTNU` restart in the mode `SW6` selects. In match mode the cue box also does:
   - ball in hand (top view): direction keys move the cue ball (200 mm/s), MID places it;
-  - after a foul (the other player decides): MID = play on from here, DOWN = the player who fouled plays again;
+  - after a foul (the other player decides): MID = play on from here, UP = the player who fouled plays again from here, DOWN = the balls go back to where they were before the shot (with the ball on) and the player who fouled plays again; the penalty stays (`OK PLAY  UP AGAIN  DOWN RESET`). UP and DOWN are not offered once the other player leads by more than the points left;
+  - the frame ends when the lead is at least 10 more than the points left, or, from the pink on, more than the points left. Level after the black: the black is spotted again and decides;
+  - free ball (`FREE BALL`, house rule): after choosing to play, the direction keys may also move the cue ball into the D; MID without moving plays it from where it lies;
   - free ball: MID of the second five-way key (Pmod JC) nominates the next colour.
   The PC UART commands (`pc_mouse.py`) still work.
 - `rtl/btn_repeat.sv` (auto-repeat) is no longer used by the design since the tip became continuous; it is kept with its testbench.
@@ -108,14 +110,15 @@ Same wiring as the cue box (active low, external pull-ups, COM to GND), checked 
 
 | Port | Pmod | Pin | Button | Function |
 |---|---|---|---|---|
-| `JC[0]` | JC1 | K1 | UP | replay: camera 1 (first person) — not in this version |
-| `JC[1]` | JC2 | F6 | DWN | replay: camera 3 (pocket the cue ball heads to) — not in this version |
-| `JC[2]` | JC3 | J2 | LET | aim +90° (counter-clockwise) |
-| `JC[3]` | JC4 | G6 | RHT | aim −90° (clockwise) |
-| `JC[4]` | JC7 | E7 | MID | skip the replay — not in this version |
+| `JC[0]` | JC1 | K1 | UP | replay: view from above (the default); otherwise: aim lines at most half the table width (889 mm) each (the default) → off → full |
+| `JC[1]` | JC2 | F6 | DWN | replay: cue-ball view (the camera follows the cue ball) |
+| `JC[2]` | JC3 | J2 | LET | aim +30° (counter-clockwise) |
+| `JC[3]` | JC4 | G6 | RHT | aim −30° (clockwise) |
+| `JC[4]` | JC7 | E7 | MID | replay: skip; free ball: nominate the next colour |
 
 The second key's SET / RST are not wired and not used (JC8–JC10 free).
 
-- The 90° steps work in AIM only (not while armed or while the balls move); the fine aim from the mouse is kept.
+- Every shot is replayed once when the balls stop (`REPLAY` on the screen, with sound). The next shot is possible after the replay or after skipping it. The replay runs the same shot again on physics bank 1 (`rtl/game_ctrl.sv`). Testbench `tb_replay`.
+- The 30° steps work in AIM only (not while the balls move); the fine aim from the mouse is kept.
 - `SW0` + `SW5` on: LED8–12 show the JC buttons UP, DWN, LET, RHT, MID (LED13–15 off) to check the wiring.
 - First-person view after the aim ends (armed, shot running): the camera stays where it was and turns toward the cue ball every frame; it keeps the last direction when the cue ball is within 50 mm of the camera or off the table. Testbench `tb_cam_track`.

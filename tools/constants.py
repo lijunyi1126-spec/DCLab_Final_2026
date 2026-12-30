@@ -36,8 +36,8 @@ def bam(deg):
 
 # Table in doc section 1.10; EB_HALF stores (1+e_b)/2 and EC1 stores 1+e_c.
 PARAMS = dict(
-    KS=round(0.20 * G_DT2),
-    KR=round(0.006 * G_DT2),   # 2026-12-25: was 0.010, cloth felt too sticky
+    KS=round(0.18 * G_DT2),   # 2026-12-29: 0.17 still slippery after a collision; 0.20 braked draw shots too hard
+    KR=round(0.008 * G_DT2),   # 2026-12-29: at 0.0058 balls rolled far too long after a collision
     KZ=round(0.03 * G_DT2),
     EB_HALF=round((1 + 0.94) / 2 * 65536),
     MU_B=round(0.03 * 65536),
@@ -70,8 +70,8 @@ def initial_positions():
         for k in range(r + 1):
             pos.append((apex + r * row, cy + (k - r / 2) * gap))
     pos += [
-        (BAULK_X, cy + D_RADIUS),   # yellow
-        (BAULK_X, cy - D_RADIUS),   # green
+        (BAULK_X, cy - D_RADIUS),   # yellow: right of the D, seen from the baulk end
+        (BAULK_X, cy + D_RADIUS),   # green: left
         (BAULK_X, cy),              # brown
         (cx, cy),                   # blue
         (pink_x, cy),               # pink

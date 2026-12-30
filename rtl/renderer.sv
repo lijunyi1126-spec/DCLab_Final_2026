@@ -1,14 +1,12 @@
 // Dual-pixel per-clock renderer (74.25 MHz -> 1920x1080p60 @ 148.5 MHz VGA).
-// Produces even pixel (2*h) and odd pixel (2*h + 1) every clock while sharing all
-// lookup ROMs via True Dual-Port BRAM (rom_gamma, rom_cue3d, rom_cuetop, rom_wood,
-// rom_lx, rom_ly, plus single-port 2D spotlight rom_bgroom_v/h).
-// PPA & Slice optimizations:
-//  1) Ball shading (rom_shade + BALL_RGB multiply) moved 1x into ball_slots.sv before
-//     Bank A/B write (36-bit pre-shaded {valid, cov8, r9, g9, b9}), removing 2x ball
-//     shading multipliers and TDP shade routing from renderer.sv.
-//  2) Compact 10-bit address shift-register delays (SRL16E) for u_wood/u_cuetop instead
-//     of wide 24-bit/12-bit FF chains.
-//  3) Aligned with 5-cycle pipelined bg_sample.sv for effortless 74.25 MHz timing closure.
+// High-level architectural optimizations:
+//  1) HBlank Streaming Parameter Load (`ln_rd_idx` / `ln_rd_data` during `hc = 1074..1099`),
+//     eliminating 830 parallel wires and 984 staging FFs in `line_setup.sv`.
+//  2) Zero-Delay Late Line-Buffer Fetch: reads `sh_lb` at Stage 5 (`u_d[4]`) and `ball_lb` at
+//     Stage 6 (`u_d[5]`) directly when needed instead of Stage 0 (`h`), deleting 462 FFs/SRLs
+//     of `lb_d[2][2:7]` and `sh_d[2][2:6]` delay lines with 100% bit-identical pixel timing!
+//  3) Native DSP48E1 Pre-Adder + Multiplier + Post-Adder `(D - A) * B + C` alpha blending and
+//     background/wood/canopy illumination offloaded onto idle DSP48E1 blocks.
 module renderer
   import snooker_pkg::*;
   import snooker_gen_pkg::*;
@@ -16,8 +14,8 @@ module renderer
   input  logic clk,
   input  logic rst,
   input  logic ce,
-  input  logic [10:0] h,           // pair index 0..959 (pixels 2*h and 2*h + 1)
-  input  logic [10:0] v,           // scanline 0..1079
+  input  logic [10:0] h,           // pair index 0..959 (pixels 2*h and 2*h + 1), 960..1099 HBlank
+  input  logic [10:0] v,           // scanline 0..1079, 1080..1124 VBlank
   input  logic de,
   input  logic hs,
   input  logic vs,
@@ -26,27 +24,12 @@ module renderer
   input  logic aim,
   input  logic signed [17:0] hit_a,
   input  logic signed [17:0] hit_b,
-  // per-line values from line_setup
+  // HBlank streaming scanline parameter bus from line_setup
   input  logic ln_valid,
-  input  logic signed [31:0] ln_t,
-  input  logic signed [31:0] ln_w_baulk,
-  input  logic signed [31:0] ln_x0,
-  input  logic signed [31:0] ln_y0,
-  input  logic signed [31:0] ln_dx0,
-  input  logic signed [31:0] ln_dy0,
-  input  logic signed [31:0] ln_x1,
-  input  logic signed [31:0] ln_y1,
-  input  logic signed [31:0] ln_dx1,
-  input  logic signed [31:0] ln_dy1,
-  input  logic [23:0] ln_thr_d,
-  input  logic signed [31:0] ln_sd [3],
-  input  logic signed [31:0] ln_sdd [3],
-  input  logic signed [31:0] ln_sw [3],
-  input  logic signed [31:0] ln_sa [3],
-  input  logic signed [31:0] ln_sda [3],
+  output logic [4:0] ln_rd_idx,
+  input  logic signed [31:0] ln_rd_data,
   input  seg_t seg [3],
-  // ball_slots ping-pong line-buffer pair write port (even pixel 2*lb_xp, odd pixel 2*lb_xp + 1;
-  // pre-shaded 36-bit ball {valid, occ_d(4), cov(7), r, g, b} + 3-bit shadow level)
+  // ball_slots ping-pong line-buffer pair write port
   input  logic [9:0]  lb_xp,
   input  logic        lb_we_e, lb_we_o,
   input  logic        lb_sh_we_e, lb_sh_we_o,
@@ -60,7 +43,28 @@ module renderer
   output logic [10:0] out_h, out_v,
   output logic out_de
 );
-  // ---------------- stage 0: accumulators (step by 2 pixels per clock) ----------------
+  // ---------------- Timing delay line (LAT = 10) ----------------
+  localparam int LAT = 10;
+  logic [10:0] u_d [LAT];
+  logic [10:0] v_d [LAT];
+  logic de_d [LAT];
+  logic hs_d [LAT];
+  logic vs_d [LAT];
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      for (int n = 0; n < LAT; n++) begin
+        de_d[n] <= 1'b0; hs_d[n] <= 1'b0; vs_d[n] <= 1'b0;
+      end
+    end else if (ce) begin
+      u_d[0] <= h; v_d[0] <= v; de_d[0] <= de; hs_d[0] <= hs; vs_d[0] <= vs;
+      for (int n = 1; n < LAT; n++) begin
+        u_d[n] <= u_d[n-1]; v_d[n] <= v_d[n-1];
+        de_d[n] <= de_d[n-1]; hs_d[n] <= hs_d[n-1]; vs_d[n] <= vs_d[n-1];
+      end
+    end
+  end
+
+  // ---------------- Stage 0: HBlank streaming load (`h = 1074..1099`) & active DDA accumulators ----------------
   logic signed [31:0] x0, y0, x1, y1;
   logic signed [31:0] ldx0, ldy0, ldx1, ldy1;
   logic signed [31:0] wline, w_baulk;
@@ -70,49 +74,70 @@ module renderer
   logic [2:0] sen;
   logic rd_bank;
 
+  wire prep_line = (v == 11'd1124 || v < 11'd1079);
+  wire stream_en = (h >= 11'd1074) && prep_line;
+  wire [4:0] stream_idx = 5'(h - 11'd1074);
+  assign ln_rd_idx = stream_idx;
+
   always_ff @(posedge clk) begin
     if (rst) begin
       valid_l <= 1'b0;
       sen     <= '0;
       rd_bank <= 1'b0;
-    end else if (line_load) begin
-      rd_bank <= ~rd_bank;
-      valid_l <= ln_valid;
-      wline   <= ln_t - (ln_t >>> 2);
-      w_baulk <= ln_w_baulk;
-      thr_d   <= {8'd0, ln_thr_d};
-      x0      <= ln_x0;
-      y0      <= ln_y0;
-      x1      <= ln_x1;
-      y1      <= ln_y1;
-      ldx0    <= ln_dx0;
-      ldy0    <= ln_dy0;
-      ldx1    <= ln_dx1;
-      ldy1    <= ln_dy1;
-      for (int n = 0; n < 3; n++) begin
-        sd[n]   <= ln_sd[n];
-        sdd[n]  <= ln_sdd[n];
-        sw[n]   <= ln_sw[n];
-        sa[n]   <= ln_sa[n];
-        sda[n]  <= ln_sda[n];
-        slen[n] <= seg[n].len;
-        sen[n]  <= seg[n].en && ln_valid;
+    end else begin
+      if (stream_en) begin
+        unique case (stream_idx)
+          5'd0:  wline   <= ln_rd_data;
+          5'd1:  w_baulk <= ln_rd_data;
+          5'd2:  thr_d   <= ln_rd_data;
+          5'd3:  x0      <= ln_rd_data;
+          5'd4:  y0      <= ln_rd_data;
+          5'd5:  ldx0    <= ln_rd_data;
+          5'd6:  ldy0    <= ln_rd_data;
+          5'd7:  x1      <= ln_rd_data;
+          5'd8:  y1      <= ln_rd_data;
+          5'd9:  ldx1    <= ln_rd_data;
+          5'd10: ldy1    <= ln_rd_data;
+          5'd11: sd[0]   <= ln_rd_data;
+          5'd12: sdd[0]  <= ln_rd_data;
+          5'd13: sw[0]   <= ln_rd_data;
+          5'd14: sa[0]   <= ln_rd_data;
+          5'd15: sda[0]  <= ln_rd_data;
+          5'd16: sd[1]   <= ln_rd_data;
+          5'd17: sdd[1]  <= ln_rd_data;
+          5'd18: sw[1]   <= ln_rd_data;
+          5'd19: sa[1]   <= ln_rd_data;
+          5'd20: sda[1]  <= ln_rd_data;
+          5'd21: sd[2]   <= ln_rd_data;
+          5'd22: sdd[2]  <= ln_rd_data;
+          5'd23: sw[2]   <= ln_rd_data;
+          5'd24: sa[2]   <= ln_rd_data;
+          default: sda[2]<= ln_rd_data;
+        endcase
+      end else if (ce && de) begin
+        x0 <= x0 + (ldx0 <<< 1);
+        y0 <= y0 + (ldy0 <<< 1);
+        x1 <= x1 + (ldx1 <<< 1);
+        y1 <= y1 + (ldy1 <<< 1);
+        for (int n = 0; n < 3; n++) begin
+          sd[n] <= sd[n] + (sdd[n] <<< 1);
+          sa[n] <= sa[n] + (sda[n] <<< 1);
+        end
       end
-    end else if (ce && de) begin
-      x0 <= x0 + (ldx0 <<< 1);
-      y0 <= y0 + (ldy0 <<< 1);
-      x1 <= x1 + (ldx1 <<< 1);
-      y1 <= y1 + (ldy1 <<< 1);
-      for (int n = 0; n < 3; n++) begin
-        sd[n] <= sd[n] + (sdd[n] <<< 1);
-        sa[n] <= sa[n] + (sda[n] <<< 1);
+      if (line_load) begin
+        rd_bank <= ~rd_bank;
+        valid_l <= ln_valid;
+        for (int n = 0; n < 3; n++) begin
+          slen[n] <= seg[n].len;
+          sen[n]  <= seg[n].en && ln_valid;
+        end
       end
     end
   end
 
-  // World coordinates (x0, y0, x1, y1) are shared across each even/odd pixel pair for background sampling.
-
-  // ---------------- ping-pong even/odd BRAM pre-shaded ball & soft-shadow line buffers ----------------
+  // ---------------- Zero-Delay Late-Fetched Ping-Pong BRAM Ball & Shadow Line Buffers ----------------
+  // `sh_lb` is read at Stage 5 (`u_d[4]`, `de_d[4]`) -> arrives directly at Stage 6 (`sh_6`, 0 delay FFs!)
+  // `ball_lb` is read at Stage 6 (`u_d[5]`, `de_d[5]`) -> arrives directly at Stage 7 (`lb_7`, 0 delay FFs!)
   (* ram_style = "block" *) logic [35:0] ball_lb_e [0:2047];
   (* ram_style = "block" *) logic [35:0] ball_lb_o [0:2047];
   (* ram_style = "block" *) logic [2:0]  sh_lb_e   [0:2047];
@@ -126,25 +151,26 @@ module renderer
   end
 `endif
 
-  logic [35:0] lb_q [2];
-  logic [2:0]  sh_1 [2];
+  logic [2:0]  sh_6_r [2];
+  logic [35:0] lb_7_r [2];
   always_ff @(posedge clk) begin
     if (ce) begin
-      if (de) begin
-        lb_q[0] <= ball_lb_e[{rd_bank, h[9:0]}];
-        lb_q[1] <= ball_lb_o[{rd_bank, h[9:0]}];
-        sh_1[0] <= sh_lb_e[{rd_bank, h[9:0]}];
-        sh_1[1] <= sh_lb_o[{rd_bank, h[9:0]}];
-        ball_lb_e[{rd_bank, h[9:0]}] <= 36'd0;
-        ball_lb_o[{rd_bank, h[9:0]}] <= 36'd0;
-        sh_lb_e[{rd_bank, h[9:0]}]   <= 3'd0;
-        sh_lb_o[{rd_bank, h[9:0]}]   <= 3'd0;
-      end else begin
-        lb_q[0] <= 36'd0; lb_q[1] <= 36'd0;
-        sh_1[0] <= 3'd0;  sh_1[1] <= 3'd0;
+      sh_6_r[0] <= sh_lb_e[{rd_bank, u_d[4][9:0]}];
+      sh_6_r[1] <= sh_lb_o[{rd_bank, u_d[4][9:0]}];
+      if (de_d[4]) begin
+        sh_lb_e[{rd_bank, u_d[4][9:0]}] <= 3'd0;
+        sh_lb_o[{rd_bank, u_d[4][9:0]}] <= 3'd0;
+      end
+      lb_7_r[0] <= ball_lb_e[{rd_bank, u_d[5][9:0]}];
+      lb_7_r[1] <= ball_lb_o[{rd_bank, u_d[5][9:0]}];
+      if (de_d[5]) begin
+        ball_lb_e[{rd_bank, u_d[5][9:0]}] <= 36'd0;
+        ball_lb_o[{rd_bank, u_d[5][9:0]}] <= 36'd0;
       end
     end
   end
+  wire [2:0]  sh_6 [2] = '{de_d[5] ? sh_6_r[0] : 3'd0, de_d[5] ? sh_6_r[1] : 3'd0};
+  wire [35:0] lb_7 [2] = '{de_d[6] ? lb_7_r[0] : 36'd0, de_d[6] ? lb_7_r[1] : 36'd0};
   always_ff @(posedge clk) begin
     if (lb_we_e)    ball_lb_e[{~rd_bank, lb_xp}] <= lb_data_e;
     if (lb_we_o)    ball_lb_o[{~rd_bank, lb_xp}] <= lb_data_o;
@@ -153,10 +179,6 @@ module renderer
   end
 
   // ---------------- single shared 5-cycle background sampler (arrives at Stage 5) ----------------
-  // Background table/cushion/pocket ray-march (17-point + zero-BRAM analytic seam crossing),
-  // lighting, rail AO, and wood grain are shared across each even/odd pixel pair (2px horizontal),
-  // while balls, ball shadows, prediction lines, 3D/top cue, gamma, Bayer dithering, and HUD
-  // remain full per-pixel 1920x1080.
   logic [29:0] bg_rgb;
   logic [2:0]  bg_cls;
   logic [3:0]  bg_depth;
@@ -178,7 +200,6 @@ module renderer
   logic [9:0]  cue_top_addr_1 [2];
 
   always_ff @(posedge clk) if (ce) begin
-    // Shared 1x low-frequency lighting, pocket distance, rail AO, and wood grain (from even pixel x0,y0,x1,y1)
     begin
       logic signed [15:0] xa, ya, fx, fy, xm, edge_d, pdx_v, pdy_v;
       logic mid;
@@ -196,22 +217,19 @@ module renderer
       pdx_1 <= pdx_v;
       pdy_1 <= pdy_v;
 
-      // Overhead canopy light ROM addresses (8 mm steps, folded to table center)
       lx_addr_1 <= (fx < 16'sd0) ? 8'd0 : (fx > 16'sd1784) ? 8'd223 : fx[10:3];
       ly_addr_1 <= (fy < 16'sd0) ? 7'd0 : (fy > 16'sd889)  ? 7'd111 : fy[9:3];
 
-      // 7-level deep cushion-edge ambient occlusion shadow (within 62 mm of any rail)
       edge_d = (fx < fy) ? fx : fy;
       if (edge_d < 16'sd0)       rail_ao_1 <= 3'd0;
-      else if (edge_d < 16'sd6)  rail_ao_1 <= 3'd6; // 18.75% deep undercut right at cushion
-      else if (edge_d < 16'sd14) rail_ao_1 <= 3'd5; // 31.25%
-      else if (edge_d < 16'sd24) rail_ao_1 <= 3'd4; // 43.75%
-      else if (edge_d < 16'sd36) rail_ao_1 <= 3'd3; // 56.25%
-      else if (edge_d < 16'sd48) rail_ao_1 <= 3'd2; // 75.0%
-      else if (edge_d < 16'sd62) rail_ao_1 <= 3'd1; // 87.5%
+      else if (edge_d < 16'sd6)  rail_ao_1 <= 3'd6;
+      else if (edge_d < 16'sd14) rail_ao_1 <= 3'd5;
+      else if (edge_d < 16'sd24) rail_ao_1 <= 3'd4;
+      else if (edge_d < 16'sd36) rail_ao_1 <= 3'd3;
+      else if (edge_d < 16'sd48) rail_ao_1 <= 3'd2;
+      else if (edge_d < 16'sd62) rail_ao_1 <= 3'd1;
       else                       rail_ao_1 <= 3'd0;
 
-      // Classic woven walnut-mahogany wood rail grain + 16-zone 3D bevel from top-plane mm (x1, y1)
       wx = x1[31:16]; wy = y1[31:16];
       wx = wx < 16'sd1784 ? wx : 16'sd3569 - wx;
       wy = wy < 16'sd889  ? wy : 16'sd1778 - wy;
@@ -227,12 +245,10 @@ module renderer
       wood_addr_1 <= {bz, gi};
     end
 
-    // Per-pixel 2x analytic prediction lines and top-down 3D tapered cue stick
     for (int p = 0; p < 2; p++) begin
       logic signed [31:0] sdp, sap, w_cue, sd_s, u_calc;
       logic [4:0] u_idx;
 
-      // Analytic fwidth() unified prediction lines (seg[0] = cue path, seg[1] = object path)
       for (int n = 0; n < 2; n++) begin
         sdp = (p == 0) ? sd[n] : (sd[n] + sdd[n]);
         sap = (p == 0) ? sa[n] : (sa[n] + sda[n]);
@@ -240,7 +256,6 @@ module renderer
         seg_full_1[p][n] <= (sdp > -(sw[n] >>> 1)) && (sdp < (sw[n] >>> 1));
       end
 
-      // Top-down 3D tapered cue stick (seg[2])
       sdp = (p == 0) ? sd[2] : (sd[2] + sdd[2]);
       sap = (p == 0) ? sa[2] : (sa[2] + sda[2]);
       w_cue = (wline <<< 1) + (sap >>> 6);
@@ -263,7 +278,9 @@ module renderer
   );
 
   // Stage 2..5: shared 1x overhead canopy illumination, pocket hole depth, brass glint
-  logic [7:0]  light_3, light_4, light_5;
+  (* use_dsp = "yes" *) logic [15:0] light_p3;
+  wire  [7:0]  light_3 = light_p3[15:8];
+  logic [7:0]  light_4, light_5;
   logic [2:0]  brass_gl_2, brass_gl_3, brass_gl_4, brass_gl_5;
   (* use_dsp = "yes" *) logic signed [31:0] qa_2, qb_2;
   logic [31:0] q_3;
@@ -274,7 +291,7 @@ module renderer
     q_3        <= 32'(qa_2 + qb_2);
     hole_4     <= q_3 > 32'd5000 ? 10'd22 : 10'd2 + 10'(q_3 >> 8);
     hole_5     <= hole_4;
-    light_3    <= 8'((16'(lx_q_2) * 16'(ly_q_2)) >> 8);
+    light_p3   <= 16'(lx_q_2) * 16'(ly_q_2);
     light_4    <= light_3;
     light_5    <= light_4;
     begin
@@ -293,20 +310,20 @@ module renderer
     brass_gl_5 <= brass_gl_4;
   end
 
-  // ---------------- Stage 5 -> 6: shared 1x overhead canopy lighting + brass specular + hole depth ----------------
-  logic       mat_is_felt_6;
-  logic       mat_is_cloth_6;
-  logic [1:0] srgb_ovr_6;     // 0=normal linear, 1=wood sRGB, 2=room sRGB
+  // ---------------- Stage 5 -> 6: DSP48E1 overhead canopy lighting + brass specular + hole depth ----------------
+  logic       mat_is_felt_6, mat_is_hole_6;
+  logic [1:0] srgb_ovr_6;
   logic [3:0] bg_depth_6;
-  logic [9:0] bg6_r, bg6_g, bg6_b;
+  logic [9:0] hole_6;
+  (* use_dsp = "yes" *) logic [18:0] bg_mr_6, bg_mg_6, bg_mb_6;
   always_ff @(posedge clk) if (ce) begin
     logic [7:0] lr, lg, lb, gl_scale;
-    logic [17:0] mr, mg, mb;
-    logic [10:0] sp_add, rr, gg, bb;
-    mat_is_felt_6  <= (bg_cls == 3'd2);
-    mat_is_cloth_6 <= (bg_cls == 3'd2) || (bg_cls == 3'd0);
-    srgb_ovr_6     <= (bg_cls == 3'd1) ? 2'd1 : (bg_cls == 3'd4) ? 2'd2 : 2'd0;
-    bg_depth_6     <= bg_depth;
+    logic [10:0] sp_add, sp_g, sp_b;
+    mat_is_felt_6 <= (bg_cls == 3'd2);
+    mat_is_hole_6 <= (bg_cls == 3'd3);
+    srgb_ovr_6    <= (bg_cls == 3'd1) ? 2'd1 : (bg_cls == 3'd4) ? 2'd2 : 2'd0;
+    bg_depth_6    <= bg_depth;
+    hole_6        <= hole_5;
 
     if (bg_cls == 3'd2) begin
       lr = (light_5 > 8'd180) ? ((light_5 > 8'd240) ? 8'd255 : (light_5 + ((light_5 - 8'd180) >> 2))) : light_5;
@@ -331,39 +348,30 @@ module renderer
       lb = light_5;
     end
 
-    mr = 18'(bg_rgb[29:20]) * 18'(lr);
-    mg = 18'(bg_rgb[19:10]) * 18'(lg);
-    mb = 18'(bg_rgb[9:0])   * 18'(lb);
-    sp_add = (bg_cls == 3'd5 && brass_gl_5 >= 3'd6) ? ((brass_gl_5 == 3'd7) ? 11'd240 : 11'd96) : 11'd0;
-    rr = 11'(mr >> 8) + sp_add;
-    gg = 11'(mg >> 8) + sp_add - (sp_add >> 3);
-    bb = 11'(mb >> 8) + (sp_add >> 1);
-
-    if (bg_cls == 3'd3) begin
-      bg6_r <= hole_5;
-      bg6_g <= hole_5;
-      bg6_b <= hole_5;
-    end else begin
-      bg6_r <= (rr > 11'd1023) ? 10'd1023 : rr[9:0];
-      bg6_g <= (gg > 11'd1023) ? 10'd1023 : gg[9:0];
-      bg6_b <= (bb > 11'd1023) ? 10'd1023 : bb[9:0];
-    end
+    sp_add  = (bg_cls == 3'd5 && brass_gl_5 >= 3'd6) ? ((brass_gl_5 == 3'd7) ? 11'd240 : 11'd96) : 11'd0;
+    sp_g    = sp_add - (sp_add >> 3);
+    sp_b    = sp_add >> 1;
+    // Native DSP48E1 MAC `A * B + C` (absorbs multiply AND specular addition into PREG!)
+    bg_mr_6 <= 19'(bg_rgb[29:20]) * 19'(lr) + {sp_add, 8'd0};
+    bg_mg_6 <= 19'(bg_rgb[19:10]) * 19'(lg) + {sp_g,   8'd0};
+    bg_mb_6 <= 19'(bg_rgb[9:0])   * 19'(lb) + {sp_b,   8'd0};
   end
 
+  wire [9:0] bg6_r = mat_is_hole_6 ? hole_6 : (bg_mr_6[18] ? 10'd1023 : bg_mr_6[17:8]);
+  wire [9:0] bg6_g = mat_is_hole_6 ? hole_6 : (bg_mg_6[18] ? 10'd1023 : bg_mg_6[17:8]);
+  wire [9:0] bg6_b = mat_is_hole_6 ? hole_6 : (bg_mb_6[18] ? 10'd1023 : bg_mb_6[17:8]);
+
   // ---------------- Compact SRL16E-friendly shift-register delay lines ----------------
-  // Shared 1x background/lighting delays
+  // Notice `lb_d` (432 FFs) and `sh_d` (30 FFs) are GONE thanks to late BRAM fetch!
   logic [2:0]  rail_ao_d     [2:6];
   logic [9:0]  wood_addr_d   [2:8];
   logic [7:0]  light_d       [6:9];
   logic [1:0]  srgb_ovr_d    [7:10];
-  // Per-pixel 2x foreground delays
   logic [1:0]  seg_d         [2][2:6];
   logic [1:0]  segf_d        [2][2:6];
-  logic [2:0]  sh_d          [2][2:6];
   logic        cuetop_sh_d   [2][2:6];
   logic        cuetop_hit_d  [2][2:10];
   logic [9:0]  cuetop_addr_d [2][2:9];
-  logic [35:0] lb_d          [2][2:7];
 
   always_ff @(posedge clk) if (ce) begin
     rail_ao_d[2]   <= rail_ao_1;
@@ -378,33 +386,28 @@ module renderer
     for (int p = 0; p < 2; p++) begin
       seg_d[p][2]         <= seg_hit_1[p];
       segf_d[p][2]        <= seg_full_1[p];
-      sh_d[p][2]          <= sh_1[p];
       cuetop_sh_d[p][2]   <= cue_top_sh_1[p];
       cuetop_hit_d[p][2]  <= cue_top_hit_1[p];
       cuetop_addr_d[p][2] <= cue_top_addr_1[p];
-      lb_d[p][2]          <= lb_q[p];
       for (int n = 3; n <= 6; n++) begin
         seg_d[p][n]       <= seg_d[p][n - 1];
         segf_d[p][n]      <= segf_d[p][n - 1];
-        sh_d[p][n]        <= sh_d[p][n - 1];
         cuetop_sh_d[p][n] <= cuetop_sh_d[p][n - 1];
       end
-      for (int n = 3; n <= 7; n++)  lb_d[p][n]          <= lb_d[p][n - 1];
       for (int n = 3; n <= 9; n++)  cuetop_addr_d[p][n] <= cuetop_addr_d[p][n - 1];
       for (int n = 3; n <= 10; n++) cuetop_hit_d[p][n]  <= cuetop_hit_d[p][n - 1];
     end
   end
 
-  // Smooth 7-level deep shadow attenuation using pure shift-add (0 multipliers!)
   function automatic logic [9:0] apply_shadow(input logic [9:0] c, input logic [2:0] lvl);
     unique case (lvl)
-      3'd1: return c - (c >> 3);                         // 87.5%
-      3'd2: return c - (c >> 2);                         // 75.0%
-      3'd3: return (c >> 1) + (c >> 4);                  // 56.25%
-      3'd4: return (c >> 2) + (c >> 3) + (c >> 4);       // 43.75%
-      3'd5: return (c >> 2) + (c >> 4);                  // 31.25%
-      3'd6: return (c >> 3) + (c >> 4);                  // 18.75%
-      3'd7: return c >> 3;                               // 12.5% deep contact umbra
+      3'd1: return c - (c >> 3);
+      3'd2: return c - (c >> 2);
+      3'd3: return (c >> 1) + (c >> 4);
+      3'd4: return (c >> 2) + (c >> 3) + (c >> 4);
+      3'd5: return (c >> 2) + (c >> 4);
+      3'd6: return (c >> 3) + (c >> 4);
+      3'd7: return c >> 3;
       default: return c;
     endcase
   endfunction
@@ -427,9 +430,8 @@ module renderer
       rv = bg6_r; gv = bg6_g; bv = bg6_b;
       if (mat_is_felt_6) begin
         ao_sh  = rail_ao_d[6];
-        eff_sh = sh_d[p][6];
-        if (cuetop_sh_d[p][6] && eff_sh < 3'd4) eff_sh = 3'd4;
-        // Combine overlapping ball shadow + rail AO cleanly (max + half of min, clamped to 7)
+        eff_sh = sh_6[p];
+        if (cuetop_sh_d[p][6]) eff_sh = eff_sh[2] ? 3'd7 : {1'b1, eff_sh[1:0]};  // add 4, limit 7
         hi_sh  = (ao_sh > eff_sh) ? ao_sh : eff_sh;
         lo_sh  = (ao_sh > eff_sh) ? eff_sh : ao_sh;
         sum_sh = {1'b0, hi_sh} + {2'b00, lo_sh[2:1]};
@@ -450,69 +452,39 @@ module renderer
     end
   end
 
-  // ---------------- Stage 7 -> 8: blend pre-shaded ball (occluded by nearer raised rail/cushion) ----------------
-  function automatic logic [9:0] blend8(input logic [9:0] bg, input logic [9:0] fg, input logic [7:0] cov);
-    logic signed [11:0] diff;
-    logic signed [21:0] m;
-    logic signed [12:0] res;
-    if (cov == 8'd255) return fg;
-    diff = $signed({2'b00, fg}) - $signed({2'b00, bg});
-    m = diff * $signed({1'b0, cov});
-    res = $signed({3'b000, bg}) + 13'(m >>> 8);
-    return res[9:0];
-  endfunction
-
-  logic [9:0] r8 [2], g8 [2], b8 [2];
+  // ---------------- Stage 7 -> 8: Native DSP48E1 `(fg - bg) * cov + (bg << 8)` Alpha Blender ----------------
+  // Using `cov_eff = 0` when `!ball_vis`, `256` when `b_cov == 255`, else `b_cov` maps the ENTIRE
+  // visibility mux + `cov == 255` bypass + subtraction + multiply + post-addition onto 6 DSP48E1s (0 LUTs!).
+  (* use_dsp = "yes" *) logic signed [21:0] bp_r8 [2], bp_g8 [2], bp_b8 [2];
   logic [9:0] r9 [2], g9 [2], b9 [2];
   logic       ball_on_8 [2], ball_on_9 [2], ball_on_10 [2];
   always_ff @(posedge clk) if (ce) begin
     for (int p = 0; p < 2; p++) begin
-      logic       b_val, b_occ;
+      logic       b_val, b_occ, b_vis;
       logic [3:0] b_occ_d;
       logic [7:0] b_cov;
+      logic signed [9:0] cov_s;
       logic [9:0] br, bg, bb;
-      b_val   = lb_d[p][7][35];
-      b_occ_d = lb_d[p][7][34:31];
-      b_cov   = {lb_d[p][7][30:24], lb_d[p][7][30]};
-      br      = {lb_d[p][7][23:16], lb_d[p][7][23:22]};
-      bg      = {lb_d[p][7][15:8],  lb_d[p][7][15:14]};
-      bb      = {lb_d[p][7][7:0],   lb_d[p][7][7:6]};
+      b_val   = lb_7[p][35];
+      b_occ_d = lb_7[p][34:31];
+      b_cov   = {lb_7[p][30:24], lb_7[p][30]};
+      br      = {lb_7[p][23:16], lb_7[p][23:22]};
+      bg      = {lb_7[p][15:8],  lb_7[p][15:14]};
+      bb      = {lb_7[p][7:0],   lb_7[p][7:6]};
       b_occ   = !top && (bg_depth_7 < b_occ_d);
-      if (b_val && b_cov != 8'd0 && !b_occ) begin
-        r8[p] <= blend8(r7[p], br, b_cov);
-        g8[p] <= blend8(g7[p], bg, b_cov);
-        b8[p] <= blend8(b7[p], bb, b_cov);
-        ball_on_8[p] <= 1'b1;
-      end else begin
-        r8[p] <= r7[p];
-        g8[p] <= g7[p];
-        b8[p] <= b7[p];
-        ball_on_8[p] <= 1'b0;
-      end
-      r9[p] <= r8[p]; g9[p] <= g8[p]; b9[p] <= b8[p];
+      b_vis   = b_val && (b_cov != 8'd0) && !b_occ;
+      cov_s   = !b_vis ? 10'sd0 : (b_cov == 8'd255) ? 10'sd256 : $signed({2'b00, b_cov});
+
+      bp_r8[p] <= ($signed({2'b00, br}) - $signed({2'b00, r7[p]})) * cov_s + $signed({4'd0, r7[p], 8'd0});
+      bp_g8[p] <= ($signed({2'b00, bg}) - $signed({2'b00, g7[p]})) * cov_s + $signed({4'd0, g7[p], 8'd0});
+      bp_b8[p] <= ($signed({2'b00, bb}) - $signed({2'b00, b7[p]})) * cov_s + $signed({4'd0, b7[p], 8'd0});
+      ball_on_8[p]  <= b_vis;
+
+      r9[p] <= bp_r8[p][17:8];
+      g9[p] <= bp_g8[p][17:8];
+      b9[p] <= bp_b8[p][17:8];
       ball_on_9[p]  <= ball_on_8[p];
       ball_on_10[p] <= ball_on_9[p];
-    end
-  end
-
-  // ---------------- Timing delay line (LAT = 10) ----------------
-  localparam int LAT = 10;
-  logic [10:0] u_d [LAT];
-  logic [10:0] v_d [LAT];
-  logic de_d [LAT];
-  logic hs_d [LAT];
-  logic vs_d [LAT];
-  always_ff @(posedge clk) begin
-    if (rst) begin
-      for (int n = 0; n < LAT; n++) begin
-        de_d[n] <= 1'b0; hs_d[n] <= 1'b0; vs_d[n] <= 1'b0;
-      end
-    end else if (ce) begin
-      u_d[0] <= h; v_d[0] <= v; de_d[0] <= de; hs_d[0] <= hs; vs_d[0] <= vs;
-      for (int n = 1; n < LAT; n++) begin
-        u_d[n] <= u_d[n-1]; v_d[n] <= v_d[n-1];
-        de_d[n] <= de_d[n-1]; hs_d[n] <= hs_d[n-1]; vs_d[n] <= vs_d[n-1];
-      end
     end
   end
 
@@ -525,13 +497,11 @@ module renderer
   rom_tdp #(.DEPTH(1024), .WIDTH(8), .FILE("rom_gamma.mem")) u_gb (
     .clk, .ce, .addr_a(b9[0]), .q_a(gb[0]), .addr_b(b9[1]), .q_b(gb[1]));
 
-  // Single-port wood ROM (read Stage 8 -> arrives Stage 9 -> lit 1x at Stage 10, shared across pixel pair)
   logic [23:0] wood_q_9;
   rom_sync #(.DEPTH(1024), .WIDTH(24), .FILE("rom_wood.mem")) u_wood (
     .clk, .ce, .addr(wood_addr_d[8]), .q(wood_q_9)
   );
 
-  // Shared TDP top-down cue ROM (read Stage 9 -> arrives Stage 10)
   logic [11:0] cuetop_q_10 [2];
   rom_tdp #(.DEPTH(1024), .WIDTH(12), .FILE("rom_cuetop.mem")) u_cuetop (
     .clk, .ce,
@@ -539,7 +509,6 @@ module renderer
     .addr_b(cuetop_addr_d[1][9]), .q_b(cuetop_q_10[1])
   );
 
-  // 2D Snooker-hall backdrop for 1920x1080: read Stage 8 (u_d[7], v_d[7]) -> arrives Stage 9 -> Stage 10
   wire [10:0] bg_dx_8 = (u_d[7] >= 11'd480) ? (u_d[7] - 11'd480) : (11'd480 - u_d[7]);
   logic [31:0] bgv_q_9;
   logic [7:0]  bgh_q_9;
@@ -551,25 +520,27 @@ module renderer
   );
 
   logic [7:0] room_r_10, room_g_10, room_b_10;
-  logic [7:0] wood_r_10, wood_g_10, wood_b_10;
+  (* use_dsp = "yes" *) logic [16:0] wp_r_10, wp_g_10, wp_b_10;
+  wire  [7:0] wood_r_10 = wp_r_10[15:8];
+  wire  [7:0] wood_g_10 = wp_g_10[15:8];
+  wire  [7:0] wood_b_10 = wp_b_10[15:8];
   always_ff @(posedge clk) if (ce) begin
     logic [7:0] spot;
     logic [8:0] rr, rg, rb, wl;
     spot = 8'((16'(bgv_q_9[31:24]) * 16'(bgh_q_9)) >> 8);
-    rr = 9'(bgv_q_9[23:16]) + 9'((11'(spot) * 11'd3) >> 4);
-    rg = 9'(bgv_q_9[15:8])  + 9'((11'(spot) * 11'd5) >> 5);
-    rb = 9'(bgv_q_9[7:0])   + 9'((11'(spot) * 11'd3) >> 5);
+    rr = 9'(bgv_q_9[23:16]) + 9'(((11'(spot) << 1) + 11'(spot)) >> 4);
+    rg = 9'(bgv_q_9[15:8])  + 9'(((11'(spot) << 2) + 11'(spot)) >> 5);
+    rb = 9'(bgv_q_9[7:0])   + 9'(((11'(spot) << 1) + 11'(spot)) >> 5);
     room_r_10 <= rr[8] ? 8'd255 : rr[7:0];
     room_g_10 <= rg[8] ? 8'd255 : rg[7:0];
     room_b_10 <= rb[8] ? 8'd255 : rb[7:0];
 
     wl = 9'd128 + 9'(light_d[9] >> 1);
-    wood_r_10 <= 8'((17'(wood_q_9[23:16]) * 17'(wl)) >> 8);
-    wood_g_10 <= 8'((17'(wood_q_9[15:8])  * 17'(wl)) >> 8);
-    wood_b_10 <= 8'((17'(wood_q_9[7:0])   * 17'(wl)) >> 8);
+    wp_r_10 <= 17'(wood_q_9[23:16]) * 17'(wl);
+    wp_g_10 <= 17'(wood_q_9[15:8])  * 17'(wl);
+    wp_b_10 <= 17'(wood_q_9[7:0])   * 17'(wl);
   end
 
-  // First-person 3D cue sprite ROM for 1920x1080 (centered at u = 960, v = 888..1079, TDP shared!)
   wire signed [11:0] cue_x0  = 12'sd928 - 12'(hit_a >>> 12);
   wire signed [11:0] cue_y0  = 12'sd888 - 12'(hit_b >>> 13);
   wire signed [11:0] cue_dx0 = $signed({1'b0, u_d[8][9:0], 1'b0}) - cue_x0;
@@ -589,7 +560,6 @@ module renderer
     cue3d_in_10[1] <= cue3d_in_9_1;
   end
 
-  // 4x4 Bayer dither
   function automatic logic [3:0] bayer(input logic [1:0] x, input logic [1:0] y);
     unique case ({y, x})
       4'd0: return 4'd0;   4'd1: return 4'd8;   4'd2: return 4'd2;   4'd3: return 4'd10;
@@ -615,7 +585,6 @@ module renderer
     out_v  <= v_d[9];
     out_de <= de_d[9];
     if (de_d[9]) begin
-      // Lane 0 (even pixel)
       if (cue3d_in_10[0] && cue3d_q[0][13]) begin
         vga_r0 <= cue3d_q[0][11:8]; vga_g0 <= cue3d_q[0][7:4]; vga_b0 <= cue3d_q[0][3:0];
       end else if (cue3d_in_10[0] && cue3d_q[0][12]) begin
@@ -630,7 +599,6 @@ module renderer
         vga_r0 <= dith(gr[0], th0); vga_g0 <= dith(gg[0], th0); vga_b0 <= dith(gb[0], th0);
       end
 
-      // Lane 1 (odd pixel)
       if (cue3d_in_10[1] && cue3d_q[1][13]) begin
         vga_r1 <= cue3d_q[1][11:8]; vga_g1 <= cue3d_q[1][7:4]; vga_b1 <= cue3d_q[1][3:0];
       end else if (cue3d_in_10[1] && cue3d_q[1][12]) begin

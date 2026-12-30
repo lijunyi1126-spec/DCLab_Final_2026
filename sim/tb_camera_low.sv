@@ -34,7 +34,7 @@ module tb_camera_low;
   logic [6:0] d_my[N_BALLS], d_mcy;
   logic [N_BALLS-1:0] d_mact;
 
-  camera_proj dut(
+  camera_proj dut(.replay(1'b0), 
     .clk, .rst, .start, .done, .commit_tick, .view_top(1'b0), .in_aim(1'b1), .psi(32'd0),
     .rd_ball, .rd_x, .rd_y, .rd_active(1'b1), .c_req, .c_a, .c_done, .c_ux(cux), .c_uy(cuy),
     .pred1, .pred2, .pred_ok(1'b0), .d_top, .d_aim, .d_cx, .d_cy, .d_cos, .d_sin,

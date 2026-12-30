@@ -5,11 +5,11 @@
 //   iverilog -g2005 -o tb_sfx tb_snooker_sfx.v snooker_sfx.v && vvp tb_sfx
 //   python3 compare_rtl.py
 //
-// The DUT runs with CLK_HZ = 64 * FS so the simulation is fast; the RTL is the same at 65 MHz.
+// The DUT runs with CLK_HZ = 128 * FS so the simulation is fast; the RTL is the same at 65 MHz.
 `timescale 1ns/1ps
 module tb_snooker_sfx;
     localparam integer FS = 48000;
-    localparam integer CLK_HZ = FS * 64;
+    localparam integer CLK_HZ = FS * 128;
 
     reg        clk = 1'b0, rst = 1'b1;
     reg        hit_stb = 1'b0, pocket_stb = 1'b0;
@@ -40,7 +40,7 @@ module tb_snooker_sfx;
             while (have && ev_idx == i) begin
                 @(negedge clk);
                 if (ev_kind == 1) begin hit_stb = 1'b1; hit_vel = ev_vel; end
-                else               pocket_stb = 1'b1;
+                else begin pocket_stb = 1'b1; hit_vel = ev_vel; end
                 @(negedge clk);
                 hit_stb = 1'b0; pocket_stb = 1'b0;
                 n_ev = n_ev + 1;

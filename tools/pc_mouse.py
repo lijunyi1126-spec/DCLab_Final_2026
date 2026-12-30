@@ -7,7 +7,7 @@ Usage: python pc_mouse.py COM5
   Left double click          replay request (the replay itself is not in the test version)
   Wheel                      choose the shot speed (finer steps below 0.5 m/s)
   M                          cycle the base mode: tip and aim, aim only, tip only
-  Space                      fire at the chosen speed (only acts after the lock)
+  Space                      fire at the chosen speed (the lock is optional)
   V / R                      toggle the camera / restart the game in the current mode
   P                          switch between practice and match mode (restarts the game)
   Y / N                      match, after a foul: play it yourself / make the opponent play again
@@ -219,7 +219,7 @@ class Pad:
     def fire(self):
         self.link.send(1, [self.speed & 0xFF, self.speed >> 8])
         self.sent += 1
-        self.note = f"已送出 {self.speed} mm/s（要先鎖定才會出桿，看 LED 2）"
+        self.note = f"已送出 {self.speed} mm/s（瞄準中或鎖定後都會直接出桿）"
         self.refresh()
 
     def next_mode(self):

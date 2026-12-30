@@ -4,8 +4,8 @@
 //   3 clutch released (no engage): angle frozen, raw_count still counts; engaged again it continues
 //   4 overflow: saturates to +255 / -256, aim_ovf sticky, zero clears it
 //   5 gain changed at run time: no jump, later counts use the new gain
-//   6 axis select (Y) and invert;  7 ARMED holds the aim;  8 AIM line on the UART
-//   9 second five-way key: right / left turn the aim by exactly 90 degrees, not while armed
+//   6 axis select (Y) and invert;  7 a running shot holds the aim (OK does not);  8 AIM line on the UART
+//   9 second five-way key: right / left turn the aim by 30 degrees, OK does not lock
 module tb_aim;
   import snooker_pkg::*;
   localparam int CPB = 16;
@@ -23,14 +23,14 @@ module tb_aim;
     .zero, .gain_we, .gain_wdata(gain_w), .aim_valid, .aim_delta, .raw_count(raw), .aim_ovf, .gain
   );
 
-  logic engage = 1, ok_p = 0, game_moving = 0, step_cw = 0, step_ccw = 0;
+  logic engage = 1, ok_p = 0, pow_p = 0, game_moving = 0, step_cw = 0, step_ccw = 0;
   logic in_aim, measuring, pending_click, shot_valid, replay, vt;
   logic [31:0] psi;
   logic signed [17:0] hit_a, hit_b;
   logic [15:0] aim_version, shot_mm_s;
   shot_t shot;
-  cue_controller #(.DOUBLE_CLICK_CYCLES(100), .POWER_TIMEOUT_CYCLES(1_000_000)) u_cue (
-    .clk, .rst, .mouse_valid(1'b0), .dx(8'sd0), .dy(8'sd0), .buttons(8'd0), .power_valid(1'b0), .power_mm_s(16'd0),
+  cue_controller #(.DOUBLE_CLICK_CYCLES(100)) u_cue (
+    .clk, .rst, .mouse_valid(1'b0), .dx(8'sd0), .dy(8'sd0), .buttons(8'd0), .power_valid(pow_p), .power_mm_s(16'd500),
     .game_moving, .game_reset(1'b0), .hold(1'b0), .in_hand(1'b0), .aim_bump(1'b0),
     .box_mode(1'b1), .box_engage(engage), .aim_valid, .aim_delta, .aim_zero(zero), .aim_step_cw(step_cw), .aim_step_ccw(step_ccw), .box_ok(ok_p),
     .box_tip_set(1'b0), .box_tip_a(18'sd0), .box_tip_b(18'sd0), .b_min(-18'sd52429), .shot_mm_s,
@@ -167,14 +167,18 @@ module tb_aim;
     check(raw == 0, "invert: dy negated");
     axis_y = 0; inv = 0;
 
-    // 7. ARMED holds the aim
+    // 7. no confirm key: OK does nothing; a running shot holds the aim
     ok_p = 1; cyc(1); ok_p = 0; cyc(3);
-    check(measuring, "OK: armed");
+    check(in_aim && !measuring, "OK in AIM does nothing");
+    pow_p = 1; cyc(1); pow_p = 0; cyc(3);
+    check(in_aim, "clutch held: a speed does not fire");
+    engage = 0; cyc(1); pow_p = 1; cyc(1); pow_p = 0; cyc(3); engage = 1;
+    check(!in_aim && !measuring, "a speed fires straight from AIM");
     p0 = psi;
     packet(50);
-    check(psi == p0 && raw == 50, "ARMED: angle locked, raw_count still counts");
-    ok_p = 1; cyc(1); ok_p = 0; cyc(3);
-    check(in_aim, "cancelled");
+    check(psi == p0 && raw == 50, "shot running: angle locked, raw_count still counts");
+    game_moving = 1; cyc(5); game_moving = 0; cyc(5);
+    check(in_aim, "balls stopped: back to AIM");
 
     // 8. UART AIM line
     do_zero();
@@ -193,24 +197,24 @@ module tb_aim;
     cyc(80 * 10 * CPB);
     check(lines == 2 && line == "AIM raw=0 ang16=0 deg=0.00 gain=122272 ovf=0", $sformatf("UART \"%s\"", line));
 
-    // 9. 90 degree steps
+    // 9. 30 degree steps
     do_zero();
     step_cw = 1; cyc(1); step_cw = 0; cyc(3);
-    check(ang16 == 16'h4000, $sformatf("right: +90 deg clockwise (angle16 %0d)", ang16));
+    check(ang16 == 16'h1555, $sformatf("right: +30 deg clockwise (angle16 %0d)", ang16));
     step_cw = 1; cyc(1); step_cw = 0; cyc(3);
     step_cw = 1; cyc(1); step_cw = 0; cyc(3);
-    check(ang16 == 16'hC000, "right x3: 270 deg");
+    check(ang16 == 16'h3FFF, "right x3: 90 deg");
     step_ccw = 1; cyc(1); step_ccw = 0; cyc(3);
-    check(ang16 == 16'h8000, "left: back to 180 deg");
+    check(ang16 == 16'h2AAA, "left: back to 60 deg");
     packet(7);
     p0 = psi;
     step_ccw = 1; cyc(1); step_ccw = 0; cyc(3);
-    check(psi == p0 + 32'h4000_0000, "the fine mouse aim is kept across a 90 deg step");
-    ok_p = 1; cyc(1); ok_p = 0; cyc(3);
+    check(psi == p0 + 32'h1555_5555, "the fine mouse aim is kept across a 30 deg step");
     p0 = psi;
+    engage = 0; cyc(1); pow_p = 1; cyc(1); pow_p = 0; cyc(3); engage = 1;
+    check(!in_aim && shot.psi == p0, "a speed fires with the current aim, no confirm key");
     step_cw = 1; cyc(1); step_cw = 0; cyc(3);
-    check(psi == p0, "ARMED: 90 deg step ignored");
-    ok_p = 1; cyc(1); ok_p = 0; cyc(3);
+    check(psi == p0, "shot running: 30 deg step ignored");
 
     $display("TB_AIM_DONE errors=%0d", errors);
     $finish;

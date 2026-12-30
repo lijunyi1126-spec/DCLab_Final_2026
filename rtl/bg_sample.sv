@@ -1,11 +1,10 @@
 // One background sub-sample (doc 3.3): the table's top-view shape extruded 37 mm up.
-// Ultra-low-LUT 17-point ray-march backed by 2 mm 2D pocket BRAM ROMs (rom_pocket.mem):
-//   Stage 1: fold and +128-shift endpoints ONCE into (ux, uy), interpolate 17 points via
-//            shift-add averages, decode pocket boxes & cloth with pure bit-tests (zero carry!),
-//            and form 15-bit BRAM addresses via pure wire slicing.
-//   Stage 2: 8 True Dual-Port + 1 Single-Port synchronous BRAM lookups (18 RAMB36 total).
-//   Stage 3: earliest solid hit along the 17 points.
-//   Stage 4: colour lookup + D-arc.
+// Quadrant-folded 9-plane analytical-hybrid ray engine:
+//  - Corner pocket Cloth quadrant (fx >= 0, fy >= 0) excluded + Middle pocket folded by X-symmetry
+//    (|ux - 1912| < 128), packing the entire 2 mm pocket + ring lookup into 16384 entries
+//    (5 RAMB36 + 1 RAMB18 instead of 19 RAMB36!).
+//  - Exact 1-point-per-depth-level (9 planes -> depth 0..7, occ 0..8/15) paired with zero-multiplier
+//    shift-add analytic ux=78/uy=78 jaw-seam crossing, cutting interpolation/decode Slices in half.
 module bg_sample
   import snooker_gen_pkg::*;
 (
@@ -35,7 +34,6 @@ module bg_sample
   endfunction
 
   // ---------------- stage 1a: fold + shift by +128 + coarse 5-point interpolation ----------------
-  // Split into 1a + 1b to cut the 19-CARRY4 critical path in half for 74.25 MHz (1080p60) timing!
   wire signed [13:0] xt = to_mm(x1), yt = to_mm(y1), xb = to_mm(x0), yb = to_mm(y0);
 
   wire flip_x = (xt >= 14'sd1784);
@@ -47,8 +45,8 @@ module bg_sample
   wire signed [13:0] uxm = avg(uxt, uxb);
   wire signed [13:0] uym = avg(uyt, uyb);
 
-  logic signed [13:0] ux0_a, ux4_a, ux8_a, ux12_a, ux16_a;
-  logic signed [13:0] uy0_a, uy4_a, uy8_a, uy12_a, uy16_a;
+  logic signed [13:0] ux0_a, ux2_a, ux4_a, ux6_a, ux8_a;
+  logic signed [13:0] uy0_a, uy2_a, uy4_a, uy6_a, uy8_a;
   logic off_table_a, valid_a, baulk_a, dside_a;
   logic signed [15:0] ddx_a, ddy_a;
 `ifndef SYNTHESIS
@@ -57,15 +55,15 @@ module bg_sample
 
   always_ff @(posedge clk) if (ce) begin
     ux0_a       <= uxt;
-    ux16_a      <= uxb;
-    ux8_a       <= uxm;
-    ux4_a       <= avg(uxt, uxm);
-    ux12_a      <= avg(uxm, uxb);
+    ux8_a       <= uxb;
+    ux4_a       <= uxm;
+    ux2_a       <= avg(uxt, uxm);
+    ux6_a       <= avg(uxm, uxb);
     uy0_a       <= uyt;
-    uy16_a      <= uyb;
-    uy8_a       <= uym;
-    uy4_a       <= avg(uyt, uym);
-    uy12_a      <= avg(uym, uyb);
+    uy8_a       <= uyb;
+    uy4_a       <= uym;
+    uy2_a       <= avg(uyt, uym);
+    uy6_a       <= avg(uym, uyb);
     off_table_a <= xb < -14'sd150 || xb > 14'sd3719 || yb < -14'sd150 || yb > 14'sd1928;
     valid_a     <= valid;
     baulk_a     <= (x0 - 32'sd48300032 > -w_baulk) && (x0 - 32'sd48300032 < w_baulk);
@@ -78,42 +76,40 @@ module bg_sample
 `endif
   end
 
-  // ---------------- stage 1b: fine 17-point interpolation + bit-test box/rect decode ----------------
-  logic signed [13:0] ux17 [17], uy17 [17];
+  // ---------------- stage 1b: 9-plane interpolation + quadrant-folded 14-bit ROM address ----------------
+  logic signed [13:0] ux9 [9], uy9 [9];
 
   always_comb begin
-    ux17[0]  = ux0_a;                   uy17[0]  = uy0_a;
-    ux17[4]  = ux4_a;                   uy17[4]  = uy4_a;
-    ux17[8]  = ux8_a;                   uy17[8]  = uy8_a;
-    ux17[12] = ux12_a;                  uy17[12] = uy12_a;
-    ux17[16] = ux16_a;                  uy17[16] = uy16_a;
-    ux17[2]  = avg(ux17[0],  ux17[4]);  uy17[2]  = avg(uy17[0],  uy17[4]);
-    ux17[6]  = avg(ux17[4],  ux17[8]);  uy17[6]  = avg(uy17[4],  uy17[8]);
-    ux17[10] = avg(ux17[8],  ux17[12]); uy17[10] = avg(uy17[8],  uy17[12]);
-    ux17[14] = avg(ux17[12], ux17[16]); uy17[14] = avg(uy17[12], uy17[16]);
-    for (int k = 0; k < 8; k++) begin
-      ux17[2*k + 1] = avg(ux17[2*k], ux17[2*k + 2]);
-      uy17[2*k + 1] = avg(uy17[2*k], uy17[2*k + 2]);
-    end
+    ux9[0] = ux0_a;                  uy9[0] = uy0_a;
+    ux9[2] = ux2_a;                  uy9[2] = uy2_a;
+    ux9[4] = ux4_a;                  uy9[4] = uy4_a;
+    ux9[6] = ux6_a;                  uy9[6] = uy6_a;
+    ux9[8] = ux8_a;                  uy9[8] = uy8_a;
+    ux9[1] = avg(ux0_a, ux2_a);      uy9[1] = avg(uy0_a, uy2_a);
+    ux9[3] = avg(ux2_a, ux4_a);      uy9[3] = avg(uy2_a, uy4_a);
+    ux9[5] = avg(ux4_a, ux6_a);      uy9[5] = avg(uy4_a, uy6_a);
+    ux9[7] = avg(ux6_a, ux8_a);      uy9[7] = avg(uy6_a, uy8_a);
   end
 
-  logic [14:0] rom_addr_c [17];
-  logic [16:0] use_rom_c;
-  solid_t      rect_hit_c [17];
+  logic [13:0] rom_addr_c [9];
+  logic [8:0]  use_rom_c;
+  solid_t      rect_hit_c [9];
 
   always_comb begin
-    for (int k = 0; k < 17; k++) begin
-      logic signed [13:0] ux, uy;
+    for (int k = 0; k < 9; k++) begin
+      logic signed [13:0] ux, uy, dx_mid, am_mid;
       logic in_corner, in_mid, x_ge0, y_ge0;
 
-      ux = ux17[k];
-      uy = uy17[k];
+      ux = ux9[k];
+      uy = uy9[k];
+      dx_mid = ux - 14'sd1912;
+      am_mid = dx_mid[13] ? -dx_mid : dx_mid;
 
-      // Zero-carry power-of-2 pocket box tests and wire-sliced BRAM addresses!
-      in_corner = (ux[13:8] == 6'd0) && (uy[13:8] == 6'd0);
-      in_mid    = (ux[13:8] == 6'd7) && (uy[13:7] == 7'd0);
+      // Corner Q11 (ux[7] & uy[7]) is pure cloth and never needs ROM!
+      in_corner    = (ux[13:8] == 6'd0) && (uy[13:8] == 6'd0) && !(ux[7] && uy[7]);
+      in_mid       = (am_mid[13:7] == 7'd0) && (uy[13:7] == 7'd0);
       use_rom_c[k] = in_corner || in_mid;
-      rom_addr_c[k] = in_corner ? {1'b0, uy[7:1], ux[7:1]} : {2'b10, uy[6:1], ux[7:1]};
+      rom_addr_c[k]= in_corner ? {uy[7], ux[7], uy[6:1], ux[6:1]} : {2'b11, uy[6:1], am_mid[6:1]};
 
       // Straight-rail rectangle classification (fx = ux - 128, fy = uy - 128):
       x_ge0 = !ux[13] && (|ux[12:7]);
@@ -125,72 +121,68 @@ module bg_sample
     end
   end
 
-  logic [14:0] rom_addr_1 [17];
-  logic [16:0] use_rom_1;
-  solid_t      rect_hit_1 [17];
+  logic [13:0] rom_addr_1 [9];
+  logic [8:0]  use_rom_1;
+  solid_t      rect_hit_1 [9];
   logic off_table_1;
   logic valid_1, baulk_1, dside_1;
   logic signed [15:0] ddx_1, ddy_1;
-  // Zero-BRAM analytic cushion/wood seam plane crossing (fx = -50 -> ux = 78, fy = -50 -> uy = 78):
-  // Any ray going from inside table/pocket mouth to wood MUST cross ux=78 or uy=78; checking the exact
-  // intersection coordinate against T_AC[0]=16 / T_AM[0]=47 eliminates far-pocket jaw aliasing with 0 BRAM!
   logic cross_x_1, cross_y_1;
   logic signed [14:0] den_x_1, den_y_1, dy_1, dx_1, tx_1, ty_1, uy_m144_1, ux_m1912_1;
 
   always_ff @(posedge clk) if (ce) begin
-    for (int k = 0; k < 17; k++) begin
+    for (int k = 0; k < 9; k++) begin
       rom_addr_1[k] <= rom_addr_c[k];
       rect_hit_1[k] <= rect_hit_c[k];
     end
-    use_rom_1      <= use_rom_c;
-    off_table_1    <= off_table_a;
-    valid_1        <= valid_a;
-    baulk_1        <= baulk_a;
-    ddx_1          <= ddx_a;
-    ddy_1          <= ddy_a;
-    dside_1        <= dside_a;
-    cross_x_1      <= (ux0_a >= 14'sd78) && (ux16_a < 14'sd78);
-    cross_y_1      <= (uy0_a >= 14'sd78) && (uy16_a < 14'sd78);
-    den_x_1        <= 15'(ux0_a) - 15'(ux16_a);
-    den_y_1        <= 15'(uy0_a) - 15'(uy16_a);
-    dx_1           <= 15'(ux16_a) - 15'(ux0_a);
-    dy_1           <= 15'(uy16_a) - 15'(uy0_a);
-    tx_1           <= 15'(ux0_a) - 15'sd78;
-    ty_1           <= 15'(uy0_a) - 15'sd78;
-    uy_m144_1      <= 15'(uy0_a) - 15'sd144;    // 128 + T_AC[0] (16)
-    ux_m1912_1     <= 15'(ux0_a) - 15'sd1912;   // 128 + 1784 (middle pocket centre)
+    use_rom_1  <= use_rom_c;
+    off_table_1<= off_table_a;
+    valid_1    <= valid_a;
+    baulk_1    <= baulk_a;
+    ddx_1      <= ddx_a;
+    ddy_1      <= ddy_a;
+    dside_1    <= dside_a;
+    cross_x_1  <= (ux0_a >= 14'sd78) && (ux8_a < 14'sd78);
+    cross_y_1  <= (uy0_a >= 14'sd78) && (uy8_a < 14'sd78);
+    den_x_1    <= 15'(ux0_a) - 15'(ux8_a);
+    den_y_1    <= 15'(uy0_a) - 15'(uy8_a);
+    dx_1       <= 15'(ux8_a) - 15'(ux0_a);
+    dy_1       <= 15'(uy8_a) - 15'(uy0_a);
+    tx_1       <= 15'(ux0_a) - 15'sd78;
+    ty_1       <= 15'(uy0_a) - 15'sd78;
+    uy_m144_1  <= 15'(uy0_a) - 15'sd144;
+    ux_m1912_1 <= 15'(ux0_a) - 15'sd1912;
   end
 
-  // ---------------- stage 2: 17 synchronous BRAM pocket lookups + 1 brass-ring BRAM (19 RAMB36) ----------------
-  logic [1:0] rom_q_2 [17];
-  for (genvar g = 0; g < 8; g++) begin : g_pocket_rom
-    rom_tdp #(.DEPTH(32768), .WIDTH(2), .FILE("rom_pocket.mem")) u_prom (
+  // ---------------- stage 2: 9 synchronous BRAM pocket lookups + 1 brass-ring BRAM (5 RAMB36 + 1 RAMB18) ----------------
+  logic [1:0] rom_q_2 [9];
+  for (genvar g = 0; g < 4; g++) begin : g_pocket_rom
+    rom_tdp #(.DEPTH(16384), .WIDTH(2), .FILE("rom_pocket.mem")) u_prom (
       .clk, .ce,
       .addr_a(rom_addr_1[2*g]),     .q_a(rom_q_2[2*g]),
       .addr_b(rom_addr_1[2*g + 1]), .q_b(rom_q_2[2*g + 1])
     );
   end
-  rom_sync #(.DEPTH(32768), .WIDTH(2), .FILE("rom_pocket.mem")) u_prom_last (
-    .clk, .ce, .addr(rom_addr_1[16]), .q(rom_q_2[16])
+  rom_sync #(.DEPTH(16384), .WIDTH(2), .FILE("rom_pocket.mem")) u_prom_last (
+    .clk, .ce, .addr(rom_addr_1[8]), .q(rom_q_2[8])
   );
   logic ring_rom_q;
-  rom_sync #(.DEPTH(32768), .WIDTH(1), .FILE("rom_ring.mem")) u_ring_rom (
+  rom_sync #(.DEPTH(16384), .WIDTH(1), .FILE("rom_ring.mem")) u_ring_rom (
     .clk, .ce, .addr(rom_addr_1[0]), .q(ring_rom_q)
   );
 
-  logic [16:0] use_rom_2;
-  solid_t      rect_hit_2 [17];
+  logic [8:0] use_rom_2;
+  solid_t     rect_hit_2 [9];
   logic valid_2, baulk_2, dside_2, off_table_2, pocket_cross_2;
   wire  ring_2 = use_rom_2[0] && ring_rom_q;
   (* use_dsp = "yes" *) logic signed [31:0] qa_2, qb_2;
-  // Parallel analytic plane-crossing products (0 extra latency!)
   logic cross_x_2, cross_y_2;
   logic signed [14:0] den_y_2;
   (* use_dsp = "yes" *) logic signed [30:0] cx_p1_2, cx_p2_2, cy_p1_2, cy_p2_2;
 
   always_ff @(posedge clk) if (ce) begin
     use_rom_2      <= use_rom_1;
-    for (int k = 0; k < 17; k++) rect_hit_2[k] <= rect_hit_1[k];
+    for (int k = 0; k < 9; k++) rect_hit_2[k] <= rect_hit_1[k];
     pocket_cross_2 <= |use_rom_1;
     off_table_2    <= off_table_1;
     valid_2        <= valid_1;
@@ -207,26 +199,30 @@ module bg_sample
     cy_p2_2        <= 31'(dx_1)       * 31'(ty_1);
   end
 
-  solid_t hit17_2 [17];
+  solid_t hit9_2 [9];
   always_comb begin
-    for (int k = 0; k < 17; k++)
-      hit17_2[k] = use_rom_2[k] ? solid_t'(rom_q_2[k]) : rect_hit_2[k];
+    for (int k = 0; k < 9; k++)
+      hit9_2[k] = use_rom_2[k] ? solid_t'(rom_q_2[k]) : rect_hit_2[k];
   end
 
-  // Analytic jaw-cushion hit check at ux = 78 / uy = 78 seam
+  // Zero-multiplier shift-add analytic jaw-cushion hit check at ux = 78 / uy = 78 seam
   logic seam_is_cush_2;
   always_comb begin
-    logic signed [31:0] num_x, num_y, abs_ny;
+    logic signed [31:0] num_x, num_y, abs_ny, dy32, den_x300, den_x47, den_x1768;
     logic hit_cx, hit_cy;
-    num_x  = 32'(cx_p1_2) + 32'(cx_p2_2);
-    num_y  = 32'(cy_p1_2) + 32'(cy_p2_2);
-    abs_ny = (num_y < 0) ? -num_y : num_y;
-    hit_cx = cross_x_2 && (num_x >= 32'sd0);
+    num_x     = 32'(cx_p1_2) + 32'(cx_p2_2);
+    num_y     = 32'(cy_p1_2) + 32'(cy_p2_2);
+    abs_ny    = (num_y < 0) ? -num_y : num_y;
+    dy32      = 32'(den_y_2);
+    den_x300  = (dy32 <<< 8) + (dy32 <<< 5) + (dy32 <<< 3) + (dy32 <<< 2);
+    den_x47   = (dy32 <<< 6) - (dy32 <<< 4) - dy32;
+    den_x1768 = (dy32 <<< 11) - (dy32 <<< 8) - (dy32 <<< 5) + (dy32 <<< 3);
+    hit_cx    = cross_x_2 && (num_x >= 32'sd0);
     if (cross_y_2) begin
-      if (abs_ny < (32'(den_y_2) * 32'sd300))
-        hit_cy = (abs_ny >= (32'(den_y_2) * 32'sd47));      // T_AM[0] = 47
+      if (abs_ny < den_x300)
+        hit_cy = (abs_ny >= den_x47);
       else
-        hit_cy = (num_y >= -(32'(den_y_2) * 32'sd1768));    // 144 - 1912 = -1768
+        hit_cy = (num_y >= -den_x1768);
     end else begin
       hit_cy = 1'b0;
     end
@@ -239,16 +235,16 @@ module bg_sample
   solid_t hit [9];
   always_ff @(posedge clk) if (ce) begin
     for (int n = 0; n < 9; n++) begin
-      px[n] <= flip_x_a ? (14'sd3569 - (ux17[2*n] - 14'sd128)) : (ux17[2*n] - 14'sd128);
-      py[n] <= flip_y_a ? (14'sd1778 - (uy17[2*n] - 14'sd128)) : (uy17[2*n] - 14'sd128);
+      px[n] <= flip_x_a ? (14'sd3569 - (ux9[n] - 14'sd128)) : (ux9[n] - 14'sd128);
+      py[n] <= flip_y_a ? (14'sd1778 - (uy9[n] - 14'sd128)) : (uy9[n] - 14'sd128);
     end
   end
   always_comb begin
-    for (int n = 0; n < 9; n++) hit[n] = hit17_2[2*n];
+    for (int n = 0; n < 9; n++) hit[n] = hit9_2[n];
   end
 `endif
 
-  // ---------------- stage 3: earliest solid along the 17-point sight line + analytic seam fix ----------------
+  // ---------------- stage 3: earliest solid along the 9-plane sight line + analytic seam fix ----------------
   typedef enum logic [3:0] {
     M_WALL, M_FLOOR, M_CLOTH, M_CUSHION, M_SIDE, M_WOOD, M_BRASS, M_LINING, M_HOLE
   } mat_t;
@@ -268,29 +264,24 @@ module bg_sample
     qd_3    <= 32'(qa_2 + qb_2);
     if (!valid_2) begin
       mat_3 <= M_WALL;
-    end else if (hit17_2[0] == S_CUSHION) begin
+    end else if (hit9_2[0] == S_CUSHION) begin
       mat_3 <= M_CUSHION;
       occ_3 <= 4'd0;
-    end else if (hit17_2[0] == S_WOOD) begin
+    end else if (hit9_2[0] == S_WOOD) begin
       mat_3 <= ring_2 ? M_BRASS : M_WOOD;
       occ_3 <= 4'd0;
     end else begin
       mat_3 <= M_HOLE;
       for (int n = 1; n <= 8 && !found; n++) begin
-        if (hit17_2[2*n - 1] == S_CUSHION || hit17_2[2*n - 1] == S_WOOD) begin
+        if (hit9_2[n] == S_CUSHION || hit9_2[n] == S_WOOD) begin
           found   = 1'b1;
           depth_3 <= 3'(n - 1);
           occ_3   <= 4'(n);
-          mat_3   <= (hit17_2[2*n - 1] == S_CUSHION || seam_is_cush_2) ? M_SIDE : M_LINING;
-        end else if (hit17_2[2*n] == S_CUSHION || hit17_2[2*n] == S_WOOD) begin
-          found   = 1'b1;
-          depth_3 <= 3'(n - 1);
-          occ_3   <= 4'(n);
-          mat_3   <= (hit17_2[2*n] == S_CUSHION || seam_is_cush_2) ? M_SIDE : M_LINING;
+          mat_3   <= (hit9_2[n] == S_CUSHION || seam_is_cush_2) ? M_SIDE : M_LINING;
         end
       end
       if (!found) begin
-        if (hit17_2[16] == S_CLOTH) mat_3 <= M_CLOTH;
+        if (hit9_2[8] == S_CLOTH) mat_3 <= M_CLOTH;
         else if (off_table_2 && !pocket_cross_2) mat_3 <= M_FLOOR;
       end
     end

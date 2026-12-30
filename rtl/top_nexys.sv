@@ -14,8 +14,8 @@ module top_nexys (
   // SW3: invert the turntable direction                  SW4: aim calibration page
   // SW5 (with SW0): LED8-12 show the second five-way key (Pmod JC) instead of the first
   input  logic [6:0] SW,       // SW6: match mode (two players, snooker rules); flipping it restarts the game
-  // Second five-way key on Pmod JC, active low: [0] JC1 up [1] JC2 down [2] JC3 left (aim +90)
-  //   [3] JC4 right (aim -90) [4] JC7 MID. Its SET / RST are not wired; JC8-10 unused.
+  // Second five-way key on Pmod JC, active low: [0] JC1 up [1] JC2 down [2] JC3 left (aim +45)
+  //   [3] JC4 right (aim -45) [4] JC7 MID. In a replay: MID skip, down cue-ball view, up view from above. Its SET / RST are not wired; JC8-10 unused.
   input  logic [4:0] JC,
   inout  wire  PS2_CLK,       // USB HOST port mouse, PS/2 from the PIC24
   inout  wire  PS2_DATA,
@@ -55,7 +55,7 @@ module top_nexys (
   BUFG u_pix_bufg (.I(pix_unbuf), .O(pix_clk));
   wire pix_locked = locked;
   logic aud_pdm;
-  logic gate_a_ok, gate_b_ok, gate_armed, gate_running, gate_valid, measuring, in_aim, game_moving;
+  logic gate_a_ok, gate_b_ok, gate_armed, gate_running, gate_valid, shot_ready, in_aim, game_moving;
   logic [15:0] gate_mm_s, uart_bad, uart_lost;
   logic [7:0] box_level;
   logic signed [7:0] spin_x, spin_y;
@@ -102,7 +102,7 @@ module top_nexys (
   wire [15:0] aim_deg_x100 = deg_prod[31:16];
 
   snooker_core #(.CLK_HZ(74_250_000), .UART_CLKS_PER_BIT(645),
-                 .DOUBLE_CLICK_CYCLES(30_800_000), .POWER_TIMEOUT_CYCLES(1_237_500_000)) u_core (
+                 .DOUBLE_CLICK_CYCLES(30_800_000)) u_core (
     .clk, .rst, .pix_clk, .pix_rst, .uart_rx(UART_TXD_IN), .btn_view(BTNC && !cal), .btn_reset(BTNU && !cal), .match_sw(sw_s2[6]),
     .gate_a(JA[0]), .gate_b(JA[1]),
     .box_n(JB), .view_n(JC), .view_level, .box_mode(sw_s2[1]), .box_level, .spin_x, .spin_y, .shot_fire, .shot_psi, .shot_mm_s,
@@ -110,7 +110,7 @@ module top_nexys (
     .aim_axis_y(!sw_s2[2]), .aim_invert(sw_s2[3]), .aim_cal(cal), .aim_zero,
     .aim_raw, .aim_ovf, .aim_gain, .aim_angle16, .gate_a_ok, .gate_b_ok, .gate_armed, .gate_running, .gate_valid, .gate_mm_s,
     .vga_r(VGA_R), .vga_g(VGA_G), .vga_b(VGA_B), .vga_hs(VGA_HS), .vga_vs(VGA_VS),
-    .score(), .match(), .score_p(), .view_top, .in_aim, .measuring, .game_moving,
+    .score(), .match(), .score_p(), .view_top, .in_aim, .measuring(), .shot_ready, .game_moving,
     .pred_valid(), .replay_request(), .ev_valid(), .ev_type(), .ev_a(), .ev_b(), .ev_strength(),
     .first_pocket_valid(), .first_pocket_ball(), .first_pocket_id(),
     .game_cycles_max(), .frame_cycles_max(), .pred_substeps_last(),
@@ -138,7 +138,7 @@ module top_nexys (
   // Light gate status on the LEDs and 7-segment display (rtl/board_status.sv has the legend).
   board_status u_status (
     .clk, .rst, .gate_a_raw(JA[0]), .gate_b_raw(JA[1]), .gate_a_ok, .gate_b_ok, .gate_armed,
-    .gate_running, .gate_valid, .gate_mm_s, .measuring, .in_aim, .game_moving,
+    .gate_running, .gate_valid, .gate_mm_s, .measuring(shot_ready), .in_aim, .game_moving,
     .uart_bad(uart_bad != 0), .uart_lost(uart_lost != 0),
     .box_page(sw_s2[0]), .box_level(sw_s2[5] ? {3'b000, view_level} : box_level), .view_top, .spin_x, .spin_y,
     .cal_page(cal), .cal_raw(aim_raw), .cal_deg_x100(aim_deg_x100), .aim_ovf, .ps2_ok,
