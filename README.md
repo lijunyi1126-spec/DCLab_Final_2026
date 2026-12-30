@@ -93,6 +93,10 @@ scripts/sim.sh <tb_top> "<rtl and tb files>"
 # Example: match rules, part 1 (about 2 minutes)
 XSIM_ARGS="-testplusarg p1" scripts/sim.sh tb_match_rules "$(cat scripts/rtl_files.txt) sim/tb_match_rules.sv"
 
+# Physics against the Python model, bit for bit (about 1.5 minutes); must end with TRACE MATCH
+scripts/sim.sh tb_physics "$(cat scripts/rtl_files.txt) sim/tb_physics.sv"
+python tools/compare_trace.py
+
 # Sound against the Python model, bit for bit
 scripts/sim_sfx.sh
 
@@ -102,6 +106,8 @@ scripts/sim_cue_box.sh
 
 | Testbench | Checks | Parts |
 |---|---|---|
+| `tb_physics` | 13 scenes with all 22 balls, compared with `sim/vec/expected_trace.txt` | – |
+| `tb_cam_track` | camera while a shot runs and when aiming starts again (in `sim_cue_box.sh`) | – |
 | `tb_match_rules` | end of the frame, fouls, balls back, free ball, aim line modes | `p1` … `p5` (one is required) |
 | `tb_match_keys` | match flow from the board keys | `part1` … `part3` (none = all) |
 | `tb_replay` | the replay repeats the shot exactly; view keys and skip | `part1`, `part2` |
@@ -109,7 +115,7 @@ scripts/sim_cue_box.sh
 | `tb_far_balls`, `tb_shadow`, `tb_hud_text` | pictures written to `sim/out/` | – |
 
 - Run one `sim.sh` at a time per checkout: it uses temporary files in the project root.
-- **Out of date:** `tb_physics` and `sim/vec/` still describe 13 balls, and `tb_cam_track` still uses the old port widths. Neither works with the 22-ball core, so `sim_cue_box.sh` currently ends with `tb_cam_track FAILED`.
+- After changing the physics or its constants, regenerate the vectors with `python tools/gen_physics_vectors.py`.
 
 ## Playing
 

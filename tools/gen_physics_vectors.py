@@ -1,6 +1,6 @@
 """Write sim/vec/scenes.mem for tb_physics and sim/vec/expected_trace.txt from the reference model.
 
-Each scene: 13 balls x 8 words (x y vx vy wx wy s active), then psi a b v0 cos_a sin_a nframes.
+Each scene: N_BALLS (22) balls x 8 words (x y vx vy wx wy s active), then psi a b v0 cos_a sin_a nframes.
 """
 import math
 import os

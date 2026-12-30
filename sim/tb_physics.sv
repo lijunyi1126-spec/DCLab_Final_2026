@@ -15,24 +15,24 @@ module tb_physics;
   shot_t shot, shot_held;
   params_t params;
   logic wr_en = 0, wr_bank = 0;
-  logic [3:0] wr_ball = 0;
+  logic [4:0] wr_ball = 0;
   logic [2:0] wr_field = 0;
   logic signed [31:0] wr_data = 0;
   logic c_req, c_rot;
   logic signed [31:0] c_a, c_b, c_mag;
   logic signed [17:0] c_ux, c_uy;
   logic c_done;
-  logic [3:0] trace_ball = 0;
+  logic [4:0] trace_ball = 0;
   logic signed [31:0] trace [8];
   logic [1:0] moving;
   logic ev_valid;
   ev_t ev_type;
   logic ev_bank;
-  logic [3:0] ev_a, ev_b;
+  logic [4:0] ev_a, ev_b;
   logic [2:0] ev_info;
   logic signed [31:0] ev_strength, ev_ax, ev_ay, ev_bx, ev_by;
   logic [31:0] cycles_busy;
-  logic [3:0] rd0_ball = 0, rd1_ball = 0;
+  logic [4:0] rd0_ball = 0, rd1_ball = 0;
   logic signed [31:0] rd0_x, rd0_y, rd1_x, rd1_y;
   logic rd0_active, rd1_stopped;
 
@@ -40,7 +40,7 @@ module tb_physics;
   assign a_in[0] = c_a;
   assign b_in[0] = c_b;
   cordic_arb #(.NC(1)) u_cor (.clk, .rst, .req(c_req), .rotate(c_rot), .a(a_in), .b(b_in),
-                              .done(c_done), .mag(c_mag), .ux(c_ux), .uy(c_uy));
+                              .done(c_done), .mag(c_mag), .ux(c_ux), .uy(c_uy), .ang());
 
   physics_core dut (.rd0_bank(1'b0), 
     .clk, .rst, .cmd_valid, .cmd, .cmd_bank, .shot, .respot_x(32'd0), .respot_y(32'd0), .params, .busy,
@@ -98,7 +98,7 @@ module tb_physics;
         for (int f = 0; f < 8; f++) begin
           @(negedge clk);
           wr_en = 1;
-          wr_ball = 4'(k);
+          wr_ball = 5'(k);
           wr_field = 3'(f);
           wr_data = mem[base + k * 8 + f];
         end
@@ -122,7 +122,7 @@ module tb_physics;
         sum_frame += frame_cyc;
         n_frame++;
         for (int k = 0; k < N_BALLS; k++) begin
-          trace_ball = 4'(k);
+          trace_ball = 5'(k);
           #1;
           $fwrite(fd, "%0d %0d %0d %08x %08x %08x %08x %08x %08x %08x %08x\n", sc, fr, k,
                   trace[0], trace[1], trace[2], trace[3], trace[4], trace[5], trace[6], trace[7]);
