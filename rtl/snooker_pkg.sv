@@ -38,21 +38,19 @@ package snooker_pkg;
     logic signed [17:0] cx, cy;
   } seg_t;
 
-  // Per-ball result of the frame projection.
+  // Per-ball result of the frame projection (171 bits, stored in BRAM instead of LUTRAM).
   typedef struct packed {
     logic signed [15:0] uc;            // Q4 pixels; 1080p needs x through 1919
     logic signed [15:0] vc, vs;        // Q4 pixels; 16-bit signed covers >1080 + r without wrapping
     logic [11:0] r, rsv;               // Q4 pixels
     logic [13:0] inv;                  // 32/r, Q8
     logic [9:0]  a_s;                  // shadow ellipse ratio, Q4
-    logic signed [31:0] c0;            // uc^2 - r^2, Q8 (including off-screen centres)
     logic [29:0] rs2, r2;              // squared shadow and ball radius, Q8
-    logic [11:0] fwd_mm;               // ball forward distance in integer mm (for raised-rail occlusion)
+    logic [11:0] fwd_2mm;              // ball forward distance in 2 mm units, reaches 8190 mm (for raised-rail occlusion)
     logic [2:0]  color;
   } proj_t;
 
-  // One scanline renderer slot. ball_slots produces these sequentially in hblank;
-  // renderer owns the only stored copy and walks e/de/dx once per visible pixel.
+  // One scanline renderer slot.
   typedef struct packed {
     logic signed [30:0] e;
     logic signed [24:0] de;

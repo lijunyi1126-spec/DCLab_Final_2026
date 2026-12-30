@@ -2,8 +2,9 @@
 // left double click requests replay. Replay itself is not in the test version: the request is only exported.
 //
 // Cue box (debounced buttons from the turntable box, always active):
-//   box_ok      AIM -> MEASURE (armed: aim and tip are frozen, the light gates are accepted);
-//               pressed again in MEASURE it cancels back to AIM.
+//   No confirm key (2026-12-28): a gate or PC speed fires the shot straight from AIM with the current aim
+//   and tip, except while box_engage (clutch held / calibration), so the ball can be handled safely then.
+//   The PC left click still locks the aim first (MEASURE); box_ok only cancels that lock.
 //   box_tip_set sets the tip from the direction keys (spin_select), only in AIM.
 // box_engage: the clutch is held (or the aim calibration page is on). Only then does the turntable
 // turn the aim:
@@ -12,11 +13,10 @@
 //                          instead of needing the right button.
 // Releasing the clutch freezes the aim; the tip is then set with the direction keys (snooker_core locks
 // spin_select while the clutch is held). aim_zero sets the aim back to 0 (calibration).
-// aim_step_cw / aim_step_ccw (second five-way key, right / left): turn the aim by 90 degrees in AIM;
+// aim_step_cw / aim_step_ccw (second five-way key, right / left): turn the aim by 30 degrees in AIM;
 // the mouse is for the fine aim.
 module cue_controller #(
-  parameter int DOUBLE_CLICK_CYCLES = 12_500_000,   // 250 ms
-  parameter int POWER_TIMEOUT_CYCLES = 400_000_000  // 10 s
+  parameter int DOUBLE_CLICK_CYCLES = 12_500_000    // 250 ms
 ) (
   input  logic clk,
   input  logic rst,
@@ -36,8 +36,8 @@ module cue_controller #(
   input  logic aim_valid,         // turntable aim step
   input  logic signed [31:0] aim_delta,
   input  logic aim_zero,
-  input  logic aim_step_cw,       // pulse: -90 degrees of psi (clockwise seen from above)
-  input  logic aim_step_ccw,      // pulse: +90 degrees
+  input  logic aim_step_cw,       // pulse: -30 degrees of psi (clockwise seen from above)
+  input  logic aim_step_ccw,      // pulse: +30 degrees
   input  logic box_ok,            // pulse
   input  logic box_tip_set,       // pulse
   input  logic signed [17:0] box_tip_a,
@@ -66,6 +66,7 @@ module cue_controller #(
   import snooker_pkg::*;
 
   localparam logic signed [17:0] GAIN_HIT = 18'sd328;     // 0.005 ball radius per count
+  localparam logic [31:0] PSI_STEP = 32'h1555_5555;       // 30 degrees (2^32 / 12)
   localparam logic [31:0] GAIN_PSI = 32'd477218;          // 0.04 degree per count (1/2.5 of 0.1 deg)
   localparam logic signed [17:0] A_MAX = 18'sd52429;      // 0.8
   localparam logic signed [17:0] EDGE_EXIT = 18'sd45875;  // 0.7
@@ -80,7 +81,7 @@ module cue_controller #(
   typedef enum logic [1:0] { AIM, MEASURE, MOVING } st_t;
   st_t st;
   logic left_prev, view_prev, edge_mode;
-  logic [31:0] click_cnt, pow_cnt;
+  logic [31:0] click_cnt;
   logic in_second;
   logic moved_seen;
 
@@ -137,6 +138,7 @@ module cue_controller #(
   wire signed [35:0] r2_next = rotate ? a2_cur + b2_try : r2_try;
 
   assign v_scaled = 32'(power_mm_s) * V_SCALE;
+  wire fire = power_valid && (st == MEASURE || (st == AIM && !hold && !box_engage));
 
   always_ff @(posedge clk) begin
     shot_valid <= 1'b0;
@@ -185,7 +187,6 @@ module cue_controller #(
               in_second <= 1'b0;
               if (!in_second) begin
                 st <= MEASURE;
-                pow_cnt <= 32'(POWER_TIMEOUT_CYCLES);
               end
             end else begin
               click_cnt <= click_cnt - 32'd1;
@@ -228,7 +229,7 @@ module cue_controller #(
             user_aim_act <= 1'b1;
           end
           if ((aim_step_cw ^ aim_step_ccw) && !hold && !pending_click) begin
-            psi <= aim_step_cw ? psi - 32'h4000_0000 : psi + 32'h4000_0000;
+            psi <= aim_step_cw ? psi - PSI_STEP : psi + PSI_STEP;
             aim_version <= aim_version + 16'd1;
             user_aim_act <= 1'b1;
           end
@@ -238,26 +239,10 @@ module cue_controller #(
             edge_mode <= 1'b0;
             aim_version <= aim_version + 16'd1;
           end
-          if (box_ok && !hold && !pending_click) begin
-            st <= MEASURE;
-            pow_cnt <= 32'(POWER_TIMEOUT_CYCLES);
-            user_aim_act <= 1'b1;
-          end
         end
         MEASURE: begin
-          pow_cnt <= pow_cnt - 32'd1;
-          if (power_valid) begin
-            shot.psi <= psi;
-            shot.a <= hit_a;
-            shot.b <= b_clamp(hit_b);
-            shot.cos_a <= 18'sd65536;
-            shot.sin_a <= 18'sd0;
-            shot.v0 <= v_scaled < V_MIN ? V_MIN : v_scaled > V_MAX ? V_MAX : v_scaled;
-            shot_mm_s <= power_mm_s;
-            shot_valid <= 1'b1;
-            st <= MOVING;
-          end else if (pow_cnt == 0 || (mouse_valid && right && !box_mode) || box_ok) begin
-            st <= AIM;                 // timeout or cancel
+          if ((mouse_valid && right && !box_mode) || box_ok) begin
+            st <= AIM;                 // cancelled by the player; there is no timeout
           end
         end
         default: begin
@@ -270,6 +255,19 @@ module cue_controller #(
           end
         end
       endcase
+      if (fire) begin
+        shot.psi <= psi;
+        shot.a <= hit_a;
+        shot.b <= b_clamp(hit_b);
+        shot.cos_a <= 18'sd65536;
+        shot.sin_a <= 18'sd0;
+        shot.v0 <= v_scaled < V_MIN ? V_MIN : v_scaled > V_MAX ? V_MAX : v_scaled;
+        shot_mm_s <= power_mm_s;
+        shot_valid <= 1'b1;
+        pending_click <= 1'b0;
+        in_second <= 1'b0;
+        st <= MOVING;
+      end
       if (aim_zero) begin
         psi <= '0;
         aim_version <= aim_version + 16'd1;

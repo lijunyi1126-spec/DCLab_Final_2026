@@ -44,7 +44,7 @@ module tb_cam_track;
   logic [N_BALLS-1:0] d_mact;
   logic [7:0] d_mcx;
   logic [6:0] d_mcy;
-  camera_proj dut (
+  camera_proj dut (.replay(1'b0), 
     .clk, .rst, .start, .done, .commit_tick(commit), .view_top, .in_aim, .psi,
     .rd_ball, .rd_x, .rd_y, .rd_active,
     .c_req, .c_a, .c_b, .c_rot, .c_done, .c_mag, .c_ux, .c_uy,

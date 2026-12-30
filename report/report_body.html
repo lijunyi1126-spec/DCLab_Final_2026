@@ -1,0 +1,231 @@
+<h1>FPGA 雙玩家斯諾克機台</h1>
+<div class="meta">DCLab Final Report｜Team {{TEAM}}｜{{MEMBERS}}</div>
+
+<p>我們在 Nexys A7-100T 上以純 RTL 完成雙人斯諾克：玩家推實體球通過光閘出桿，用轉盤瞄準；FPGA 即時計算 22 顆球的物理、裁判規則、3D 畫面與音效，以 1920×1080 @ 60 Hz 輸出，不用軟核處理器，也不用外部記憶體。</p>
+<p>專案從一個 AI 產生、640×480 的初版開始。<b>本報告的重點，是如何靠架構而不是堆硬體，讓每幀像素增加到 6.75 倍、球數由 13 顆增加到 22 顆，LUT 反而減少 42%。</b></p>
+<div class="two">
+<figure><img src="img/view_aim.png"><figcaption>第一人稱視角（最終版 RTL 模擬的 VGA 輸出）</figcaption></figure>
+<figure><img src="img/view_top.png"><figcaption>俯視視角（最終版 RTL 模擬的 VGA 輸出）</figcaption></figure>
+</div>
+
+<h2>1. File Structure</h2>
+<pre>Final/
+├─ rtl/                    RTL 原始碼，top module 為 top_nexys
+│  ├─ top_nexys.sv         時脈、重置、腳位、七段顯示器與 LED
+│  ├─ snooker_core.sv      遊戲核心，連接以下所有模組
+│  └─ gen/                 由 Python 產生的 ROM（.mem）與常數 package
+├─ constraints/            nexys_a7.xdc：腳位與時序約束
+├─ sim/                    testbench（tb_*.sv）與測試向量
+├─ tools/                  Python 參考模型、ROM 產生器、PC 端控制程式
+└─ scripts/                Vivado build、燒錄與模擬腳本</pre>
+<table>
+<thead><tr><th style="width:12%">功能</th><th style="width:52%">檔案（rtl/）</th><th>內容</th></tr></thead>
+<tr><td>輸入</td><td><code>shot_gate</code>、<code>ps2_mouse</code>、<code>aim_accum</code>、<code>btn_debounce</code>、<code>spin_select</code>、<code>uart_rx</code>、<code>uart_packet</code></td><td>光閘測速、轉盤角度、按鍵、擊球點、PC 封包</td></tr>
+<tr><td>遊戲控制</td><td><code>cue_controller</code>、<code>game_ctrl</code>、<code>referee</code></td><td>出桿流程、每幀排程與回放、斯諾克規則</td></tr>
+<tr><td>物理</td><td><code>physics_core</code>、<code>physics_state_ram</code>、<code>cordic_core</code>、<code>cordic_arb</code>、<code>mul_pipe</code></td><td>碰撞與摩擦、球狀態、共用運算單元</td></tr>
+<tr><td>渲染</td><td><code>camera_proj</code>、<code>line_setup</code>、<code>ball_slots</code>、<code>bg_sample</code>、<code>renderer</code>、<code>hud</code></td><td>投影、每行準備、逐像素著色、比分與小地圖</td></tr>
+<tr><td>輸出</td><td><code>vga_timing</code>、<code>video_720p_out</code>、<code>snooker_sfx</code>、<code>board_status</code>、<code>shot_report</code>、<code>aim_report</code>、<code>uart_tx</code></td><td>影像時序與換時脈（沿用 720p 檔名，輸出為 1080p）、音效、狀態、UART</td></tr>
+</table>
+
+
+
+<h2 class="pb">2. System Architecture</h2>
+<h3>2.1 依「多久算一次」分層</h3>
+<p>圖中<b style="color:#0b6e4f">綠色粗線是主要 data path</b>。每一層只做必須在那個頻率做的事：越常執行的層，每次的工作越少；越少執行的層，越能分時共用硬體。</p>
+<figure class="arch">{{ARCH}}<figcaption>圖 1　系統架構與主要 data path。除輸出層外都在 74.25 MHz。</figcaption></figure>
+
+<h3>2.2 主要 data path 上的資料</h3>
+<table>
+<thead><tr><th style="width:24%">區段</th><th style="width:33%">資料</th><th>說明</th></tr></thead>
+<tr><td>輸入 → 出桿控制</td><td>球速 16-bit（mm/s）、角度增量 32-bit</td><td>球速 = 光閘間距 40 mm ÷ 遮斷時間差；換成遊戲初速時乘 1.5</td></tr>
+<tr><td>出桿控制 → 物理</td><td>角度、擊球點、初速</td><td>球通過光閘的當下鎖存，不需要確認鍵</td></tr>
+<tr><td>物理 ↔ 球狀態 RAM</td><td>每球 x、y、vx、vy、wx、wy、s，各 32-bit</td><td>位置為 Q16（mm），速度與旋轉為 Q20（mm／子步）</td></tr>
+<tr><td>球狀態 → 投影</td><td>22 顆球的 x、y</td><td>投影成螢幕座標、半徑、陰影與深度，再依深度排序</td></tr>
+<tr><td>球體著色 → 行緩衝</td><td>每像素 36-bit</td><td>1-bit 有效、4-bit 遮擋深度、7-bit 覆蓋率、24-bit 顏色</td></tr>
+<tr><td>像素 pipeline → 輸出</td><td>每 clock 2 像素 × 12-bit</td><td>兩條 960×24-bit 行緩衝換到 148.5 MHz</td></tr>
+</table>
+
+<h3>2.3 初版與終版的架構差異</h3>
+<table>
+<thead><tr><th style="width:16%"></th><th style="width:40%">AI 初版（640×480）</th><th>終版（1920×1080）</th></tr></thead>
+<tr><td>抗鋸齒與背景</td><td>4 份平行的背景取樣，共約 14,099 LUT，占 renderer 82%</td><td>1 份取樣供兩個像素共用；邊緣用覆蓋率混色</td></tr>
+<tr><td>球的繪製</td><td>每個像素同時和 8 個球槽比較，球數受硬體份數限制</td><td>整行由遠到近畫進行緩衝，22 顆球用同一份硬體</td></tr>
+<tr><td>球面打光</td><td>在像素輸出時才算</td><td>畫進行緩衝前先算好，像素端只剩混色</td></tr>
+<tr><td>物理資料</td><td>球的欄位經寬多工器送進乘法器；乘法器連同多工器占 13,057 LUT</td><td>單一 Block RAM 加小型工作暫存器，一次搬一個欄位</td></tr>
+<tr><td>袋口外形</td><td>查表，未利用對稱（中期版本為 19 顆 RAMB36）</td><td>四象限對稱折疊，只在袋口附近查表：5 顆 RAMB36 加 1 顆 RAMB18</td></tr>
+<tr><td>時脈</td><td>全系統 40 MHz</td><td>核心 74.25 MHz、每 clock 兩像素；輸出 148.5 MHz</td></tr>
+</table>
+
+<p>有效像素率由每秒 18.4 M 增加到 124.4 M，LUT 由 46,010 降到 26,488；<b>平均每顆 LUT 產生的像素是初版的 11.7 倍</b>。完整數字在 4.3 節。</p>
+
+<h3>2.4 與公開專案比較</h3>
+<p>我們找了題目或渲染方式相近、有公開報告的專案。裝置與功能不同，資源數字不能直接比大小，這裡比的是架構選擇。</p>
+<table>
+<thead><tr><th style="width:22%">專案</th><th style="width:40%">做法</th><th>我們的不同</th></tr></thead>
+<tr><td>MIT 6.111 撞球 [1]</td><td>800×600 的 2D 畫面；每一對球各有一個碰撞模組，數量隨球數平方增加，每顆球各有一個摩擦模組</td><td>231 對球輪流使用同一個乘法器；加球只增加時間</td></tr>
+<tr><td>MIT 6.2050 3D 保齡球 [2]</td><td>浮點 ray casting，要檢查所有物體時每 11 個 clock 一條光線，因此需要 frame buffer；共 39,684 LUT、168 DSP</td><td>定點運算加逐行繪製，全畫面每 clock 2 像素，不用 frame buffer；26,488 LUT、69 DSP</td></tr>
+<tr><td>Racing the Beam 光線追蹤 [3]</td><td>同樣不用 frame buffer，640×480、每 clock 1 像素；每多一顆球就要多一組求交硬體</td><td>行緩衝把「球數」換成每行的時間，像素 pipeline 不隨球數變大</td></tr>
+</table>
+
+<h2>3. Hardware Scheduling</h2>
+<h3>3.1 遊戲流程</h3>
+<figure>{{CUE}}<figcaption>圖 2　一桿的流程</figcaption></figure>
+
+<h3>3.2 每幀的排程（<code>game_ctrl</code> FSM）</h3>
+<figure>{{FRAME}}<figcaption>圖 3　每幀的狀態機。<code>F_RESET</code> 與等待用的 <code>_W</code> 狀態省略。</figcaption></figure>
+<p>每幀在第 1080 行（畫面剛掃完）開始，依序做物理、裁判與投影，並在第 1123 行切換到新的投影結果，畫面因此不會撕裂。這段期間有 43 行 × 1100 = 47,300 個 clock。投影完成後，剩下的時間用來計算預測線；下一幀開始時，預測會在子步邊界讓出物理引擎。</p>
+<p><b>回放不錄影。</b>出桿前先把球位複製到 bank 1，球停後用同一筆出桿資料在 bank 1 重算一次。物理是定點運算，結果與原本那一桿逐位元相同，因此不需要額外的錄影記憶體。</p>
+
+
+<p><b>CORDIC 的四個使用者。</b>碰撞法線、相機與投影、預測控制、裁判復位共用同一個 CORDIC，由固定優先權的仲裁器排程，物理優先。使用者保持要求直到收到完成訊號，因此各 FSM 不必知道彼此的時序。</p>
+
+<h3>3.3 物理引擎：像小型 CPU 的 datapath</h3>
+<figure>{{PHYS}}<figcaption>圖 4　一個物理子步（1/480 秒）；每幀執行 8 次</figcaption></figure>
+<ol>
+<li><b>逐球更新。</b>移動後依接觸點的打滑速度判斷滑動或滾動，套用對應的摩擦（係數 0.18／0.008）；推桿、拉桿與定桿都由同一組公式產生。</li>
+<li><b>逐對碰撞。</b>先用座標差排除不可能接觸的球，再算距離。重疊時以二分法找回接觸瞬間，用當時的連心線交換衝量，避免薄切時方向偏掉。</li>
+<li><b>停止檢查。</b>所有球都停止後，交給裁判判定。</li>
+</ol>
+<figure>{{DPATH}}<figcaption>圖 5　物理 datapath 的最後一次改版（12/28 → 12/29）</figcaption></figure>
+<p>物理每幀只需要一次結果，所以我們一路用時間換面積：</p>
+
+<table>
+<thead><tr><th style="width:36%">版本</th><th class="n">球數</th><th class="n">LUT</th><th class="n">FF</th><th>球狀態記憶體</th><th class="n">最長一幀</th></tr></thead>
+<tr><td>初版：欄位多工</td><td class="n">13</td><td class="n">19,523</td><td class="n">–</td><td>暫存器陣列</td><td class="n">5,126 clk</td></tr>
+<tr><td>雙埠 BRAM＋兩顆球的工作暫存（11/18）</td><td class="n">13</td><td class="n">7,855</td><td class="n">4,257</td><td>14 RAMB36</td><td class="n">6,886 clk</td></tr>
+<tr><td>終版：單埠 32-bit＋工作暫存器檔</td><td class="n">22</td><td class="n">7,820</td><td class="n">1,153</td><td>1 RAMB18</td><td class="n">43,287 clk</td></tr>
+</table>
+
+<p>三列跑的是同樣 13 個測試場景，但終版有 22 顆球，球對由 78 增加到 231。終版最忙的一幀用了 43,287 個 clock，仍在 47,300 個 clock 的期限內。最後一次改版沒有再減少物理的 LUT，省下的是一半的 FF 和 13 顆 RAMB18。</p>
+
+<h3>3.4 每行：把球畫進行緩衝</h3>
+<p>渲染第 <i>n</i> 行時，另一個 bank 正在準備第 <i>n</i>+1 行，期限是 1100 個 clock。</p>
+<ul>
+<li><b>畫家演算法。</b>依深度由遠到近處理，近的球直接覆寫遠的球，不需要逐像素比較哪顆在前。</li>
+<li><b>沿著行累加，不重算圓。</b>每顆球開頭用 6 次乘法算出起點，之後「是否在圓內」與球面貼圖座標都只用加法更新，每 clock 前進 2 個像素。</li>
+<li><b>不用清除陰影緩衝。</b>重疊陰影要相加，必須知道舊值。每筆資料附上 12-bit 行編號，編號不符就當成 0，省下每行清一次的時間。</li>
+<li><b>超時保護。</b>換行時若還沒畫完就中止，只會少畫，不會寫壞正在顯示的 bank。開球畫面實測最忙的一行用 491 個 clock，沒有超時。</li>
+</ul>
+
+<h3>3.5 每像素：只帶下一級需要的資料</h3>
+<p>Pipeline 有 10 級，同時有 10 組像素在裡面。每多帶 1 bit 走完全程，就要多 10 個暫存器；兩個像素再加倍。因此我們逐項檢查每份資料<b>最晚何時才需要產生、最早何時可以丟掉</b>：</p>
+<figure>{{LIFE}}<figcaption>圖 6　像素 pipeline 中各資料的生命週期。深綠：剛取得的完整資料；淺綠：處理或延遲中；虛線：還留在記憶體，不占暫存器。</figcaption></figure>
+
+<table>
+<thead><tr><th style="width:20%">技巧</th><th style="width:46%">做法</th><th>效果</th></tr></thead>
+<tr><td>晚讀</td><td>行緩衝不在第 0 級讀，而是用已經存在的座標延遲線，在用到的前一級才讀</td><td>少延遲 36-bit × 2 像素 × 6 級的球資料與 3-bit × 2 × 5 級的陰影，共 462 bit 暫存</td></tr>
+<tr><td>延遲位址，不延遲資料</td><td>木紋的顏色是 24 bit，位址只有 10 bit；先延遲位址，最後才查表</td><td>7 級共少 98 bit，並能放進 SRL 移位暫存器</td></tr>
+<tr><td>用完就丟</td><td>檯面座標在第 1 級換成位址與旗標後就不再傳；預測線旗標在第 7 級合成後丟掉</td><td>128-bit 的座標只存在 1 級</td></tr>
+<tr><td>讀出同時清除</td><td>行緩衝每個位址讀出後，同一個 clock 寫回 0</td><td>不需要另外的清除時間或第三個 bank</td></tr>
+<tr><td>混色全部放進 DSP</td><td><code>(球−背景)×覆蓋率＋背景×256</code> 正好是 DSP48E1 的前加、乘、後加；球不可見時令覆蓋率為 0</td><td>可見性的多工器也由乘法完成，兩像素共 6 個 DSP</td></tr>
+<tr><td>HBlank 串流參數</td><td>每行 26 個 32-bit 參數，在行末最後 26 個 clock 經同一條匯流排依序載入</td><td>取代約 830 條平行線與 984 個暫存 FF</td></tr>
+</table>
+
+<h3>3.6 不做光線追蹤的立體庫邊</h3>
+<p>庫邊高 37 mm，視線可能先碰到庫邊，才碰到檯面。我們只算視線在庫邊頂面與檯面的兩個交點，再用平均（加法與移位）得到中間 7 個高度，共 9 個平面，取最先碰到的實體。</p>
+<ul>
+<li><b>直線庫邊只用比較器。</b>只有靠近袋口才查表；表利用球檯對稱只存一份。</li>
+<li><b>補上取樣漏洞。</b>遠處的袋口會從兩個平面之間穿過去，露出棕色破洞。我們改為直接計算視線與袋口接縫的交點，除法改成交叉相乘後比大小，常數乘法拆成移位相加，例如 ×300 = 256＋32＋8＋4。</li>
+</ul>
+
+
+<h2>4. Report Screenshot</h2>
+<p>以下是 Vivado 2026.1 開啟最終版 <code>routed.dcp</code>（2026-12-29 build）的截圖。</p>
+<h3>4.1 Report Timing Summary</h3>
+<figure><img src="img/timing.png"><figcaption>圖 7　Design Timing Summary：setup、hold 與 pulse width 都沒有違規</figcaption></figure>
+<table>
+<thead><tr><th>時脈</th><th class="n">頻率</th><th class="n">WNS</th><th class="n">WHS</th><th>最長路徑所在模組</th></tr></thead>
+<tr><td><code>clk_unbuf</code>（核心與渲染）</td><td class="n">74.25 MHz</td><td class="n">0.027 ns</td><td class="n">0.018 ns</td><td><code>camera_proj</code>，20 級邏輯，12.86 ns</td></tr>
+<tr><td><code>pix_unbuf</code>（影像輸出）</td><td class="n">148.5 MHz</td><td class="n">0.673 ns</td><td class="n">0.122 ns</td><td><code>hud</code>，6 級邏輯，5.57 ns</td></tr>
+</table>
+<h3>4.2 Report Utilization</h3>
+<figure><img src="img/util.png"><figcaption>圖 8　Report Utilization</figcaption></figure>
+<table>
+<thead><tr><th>資源</th><th class="n">使用</th><th class="n">可用</th><th class="n">使用率</th></tr></thead>
+<tr><td>Slice LUTs</td><td class="n">26,488</td><td class="n">63,400</td><td class="n">41.78%</td></tr>
+<tr><td>Slice Registers</td><td class="n">13,524</td><td class="n">126,800</td><td class="n">10.67%</td></tr>
+<tr><td>Slices</td><td class="n">7,914</td><td class="n">15,850</td><td class="n">49.93%</td></tr>
+<tr><td>Block RAM Tiles</td><td class="n">68</td><td class="n">135</td><td class="n">50.37%</td></tr>
+<tr><td>DSP48E1</td><td class="n">69</td><td class="n">240</td><td class="n">28.75%</td></tr>
+</table>
+<p>LUT 用量最大的模組是 <code>physics_core</code>（7,820）、<code>renderer</code>（4,275）與 <code>camera_proj</code>（4,011），合計占 61%。</p>
+
+
+<h3>4.3 與先前版本比較</h3>
+<table>
+<thead><tr><th style="width:24%">指標（routed）</th><th class="n">640×480 初版</th><th class="n">720p</th><th class="n">1080p 終版</th><th class="n">終版 vs. 初版</th></tr></thead>
+<tr><td>每幀像素</td><td class="n">307 k</td><td class="n">922 k</td><td class="n">2,074 k</td><td class="n">6.75 倍</td></tr>
+<tr><td>Slice LUTs</td><td class="n">46,010</td><td class="n">26,530</td><td class="n">26,488</td><td class="n">−42%</td></tr>
+<tr><td>Slices</td><td class="n">14,590（92%）</td><td class="n">9,989</td><td class="n">7,914（50%）</td><td class="n">−46%</td></tr>
+<tr><td>Slice Registers</td><td class="n">24,814</td><td class="n">19,428</td><td class="n">13,524</td><td class="n">−45%</td></tr>
+<tr><td>Block RAM Tiles</td><td class="n">23.5</td><td class="n">35.5</td><td class="n">68</td><td class="n">+44.5</td></tr>
+<tr><td>DSP48E1</td><td class="n">47</td><td class="n">68</td><td class="n">69</td><td class="n">+22</td></tr>
+<tr><td>其中 renderer LUT</td><td class="n">17,109</td><td class="n">9,376</td><td class="n">4,275</td><td class="n">−75%</td></tr>
+<tr><td>其中物理 LUT</td><td class="n">19,523</td><td class="n">8,307</td><td class="n">7,820</td><td class="n">−60%</td></tr>
+</table>
+
+<p>面積不是憑空消失：查表與行緩衝移到 Block RAM，乘法移到 DSP，這兩種資源原本大多閒置。原屬 renderer 的球體著色與行參數計算也移到 <code>ball_slots</code>（1,190 LUT）與 <code>line_setup</code>（1,303 LUT）。Vivado 估計總功耗為 0.689 W，其中動態 0.586 W；沒有匯入實際翻轉率，因此只供參考。</p>
+
+<h2>5. Challenges &amp; Solutions, Key Takeaways, and Suggestions</h2>
+<h3>5.1 Challenges &amp; Solutions</h3>
+
+<table>
+<thead><tr><th style="width:19%">問題</th><th style="width:38%">原因</th><th>解法與結果</th></tr></thead>
+<tr><td>提高解析度後時序不過</td><td>11/18 把全系統由 65 MHz 拉到 108 MHz 以輸出 1280×1024，WNS 為 −3.828 ns，有 2,854 個 endpoint 違規。</td><td>不再拉時脈，改為每 clock 兩像素並分開輸出時脈；29 級的背景取樣路徑切成兩級。1080p60 通過時序。</td></tr>
+<tr><td>兩個像素使邏輯加倍</td><td>直接複製渲染電路，會多一份背景取樣、球面查表與乘法器。</td><td>兩像素共用背景與燈光，球先著色再存入行緩衝。球緣、陰影與線段仍逐像素計算。</td></tr>
+<tr><td>寬多工器吃掉面積</td><td>每個欄位都能在任何時刻送進乘法器，多工器比乘法器大得多。</td><td>拆成載入、運算、寫回三段，運算時只碰工作暫存器。</td></tr>
+<tr><td>球密集時畫面缺行</td><td>一條掃描線上的球太多，準備時間超過 1100 個 clock。</td><td>一次處理一對像素，並把每顆球的乘法排進兩個 pipeline 乘法器。</td></tr>
+<tr><td>靜止畫面有條紋往下捲</td><td>像素時脈為 148.4375 MHz，與標準差 0.04%；加上 1 像素寬的絨毛雜訊，與螢幕的類比取樣產生拍頻。</td><td>MMCM 改用 VCO 742.5 MHz，得到準確的 148.5 MHz；移除絨毛雜訊，改用燈光查表加 4×4 Bayer 抖動，也消除 4-bit 色彩的色帶。</td></tr>
+<tr><td>遠處的細線斷掉</td><td>線寬小於一個像素，取樣會漏掉。</td><td>依該行的投影比例加寬，至少約一個像素；近處維持真實寬度。</td></tr>
+</table>
+
+<h3 style="break-before: page">驗證方式</h3>
+<p>我們先用 Python 寫出位元精確的參考模型，再與 RTL 模擬比對。以下測試的對象都是最終版 RTL：</p>
+<table>
+<thead><tr><th style="width:30%">測試</th><th style="width:44%">內容</th><th>結果</th></tr></thead>
+<tr><td>物理引擎</td><td>13 個場景，共 74,360 行輸出與 Python 模型逐位元比對</td><td>全部一致</td></tr>
+<tr><td>音效</td><td>67,200 個取樣與 Python 模型比對</td><td>全部一致</td></tr>
+<tr><td>比賽規則</td><td>tb_match_rules 五個部分，共 57 項檢查</td><td>通過</td></tr>
+<tr><td>按鍵與比賽流程</td><td>tb_match_keys 三個部分，共 28 項檢查</td><td>通過</td></tr>
+<tr><td>回放</td><td>tb_replay 兩個部分，共 29 項檢查，包含重算結果與原本那一桿相同</td><td>通過</td></tr>
+</table>
+
+
+<h3>5.2 Key Takeaways</h3>
+<p><b>AI 很會把東西做出來，但在這個專題裡很少主動質疑自己的架構。</b>初版與後續 RTL 都使用 AI 工具協助撰寫；從對話紀錄回頭看，面積與解析度的幾次突破，都始於我們追問架構：</p>
+<table>
+<thead><tr><th style="width:9%">日期</th><th style="width:28%">AI 當時的做法</th><th style="width:35%">我們提出的問題</th><th>結果</th></tr></thead>
+<tr><td>11/17</td><td>嘗試改變記憶體宣告來縮小狀態陣列，失敗後退回</td><td>球資訊改存在 BRAM，每次取兩個出來就好了？</td><td>物理 LUT 減少 41%（合成後）</td></tr>
+<tr><td>11/18</td><td>加上前遞邏輯，多工器只少一半</td><td>為什麼不分好幾步，或多開一個 225 FF 當暫存？</td><td>載入、運算、寫回的架構，狀態路徑由約 4,200 降到 141 LUT</td></tr>
+<tr><td>11/19</td><td>拉高時脈衝解析度，時序失敗</td><td>為什麼不讓一個 cycle 生成兩個像素？</td><td>雙像素架構，最後達到 1080p60</td></tr>
+<tr><td>11/29</td><td>複製兩份像素電路，再逐項優化</td><td>一個渲染器包辦兩個像素，共用一些資訊？</td><td>共用背景，省下 19 顆 RAMB36 與約 1,760 LUT</td></tr>
+</table>
+
+<ul>
+<li><b>先算時間預算，再決定平行度。</b>物理每幀只需更新一次，可以共用一個乘法器慢慢算；像素每 clock 都要輸出，才值得花面積做 pipeline。</li>
+<li><b>面積常浪費在搬資料，不在運算。</b>32×18 乘法只需 2 個 DSP，把資料選進乘法器卻曾用掉上萬個 LUT。</li>
+<li><b>定點運算的可重現性可以直接變成功能。</b>同樣的輸入必得同樣的結果，讓我們能與 Python 逐位元比對，也讓回放不需要錄影。</li>
+<li><b>資源夠用不代表時序夠用。</b>終版的 LUT 只用了四成，但主時脈的 WNS 只有 0.027 ns，而且最長路徑有 63% 的延遲花在繞線。</li>
+</ul>
+
+<h3>5.3 Suggestions</h3>
+<p><b>這個設計的下一步</b>（以下都是構想，尚未實作）：</p>
+<ul>
+<li><b>讓物理離開 vblank。</b>現在物理與投影要在 47,300 個 clock 內完成。若投影改讀上一幀的球位快照，物理可以使用整幀的 1,237,500 個 clock，約 26 倍，可用來增加子步或球數。代價是畫面晚一幀，並要重新安排預測線的時間。</li>
+<li><b>先排序再碰撞。</b>現在每個子步檢查全部 231 對球。沿長邊維持排序，只檢查 x 範圍重疊的球；相鄰子步的順序幾乎不變，插入排序的成本很低。</li>
+<li><b>把物理 FSM 改成微碼。</b>Datapath 已經是「讀兩個暫存器、相乘、寫回」，可以把狀態解碼換成 Block RAM 裡的控制字，減少 LUT，也能不重新合成就修改物理。</li>
+<li><b>用 FIFO 集中運算單元。</b>我們最初想過 22 個球模組排成環狀的 systolic ring，但每個模組都要有乘法器與 CORDIC，成本太高。球數更多時，可以讓各模組把運算排進 FIFO，共用少數幾個運算單元。</li>
+<li><b>讓渲染借用閒置的物理乘法器。</b>球靜止且預測線算完後，乘法器是閒置的，可以分擔每行的準備工作；前提是仲裁要保證每行的期限。</li>
+<li><b>增加時序餘裕。</b>優先在 <code>camera_proj</code> 的最長路徑加一級暫存器。它每幀只跑一次，多幾個 clock 不影響畫面。</li>
+</ul>
+<p><b>給之後做專題的同學：</b></p>
+<ul>
+<li><b>先寫參考模型。</b>一開始就準備可重複執行的比對，之後才敢大改架構；我們的物理重構多次，每次都用同一組場景逐位元驗證。</li>
+<li><b>要求 AI 先列出架構方案與成本，再寫 RTL。</b>否則它傾向沿著現有架構調參數。</li>
+<li><b>及早做完整的 place &amp; route。</b>只看合成結果會低估繞線延遲。</li>
+</ul>
+
+<h3>參考資料</h3>
+<div class="refs"><p>[1] M. Basile, Z. Choudhury, “La PC-na,” MIT 6.111, 2016. <a href="https://fpga.mit.edu/videos/2016/team22/report.pdf">fpga.mit.edu/videos/2016/team22/report.pdf</a><br>
+[2] H. Stennes, D. Erus, “FPinGA,” MIT 6.2050, 2024. <a href="https://fpga.mit.edu/videos/2024/team45/report.pdf">fpga.mit.edu/videos/2024/team45/report.pdf</a><br>
+[3] T. Verbeure, “Racing the Beam Ray Tracer,” 2018. <a href="https://tomverbeure.github.io/rtl/2018/11/26/Racing-the-Beam-Ray-Tracer.html">tomverbeure.github.io</a></p></div>

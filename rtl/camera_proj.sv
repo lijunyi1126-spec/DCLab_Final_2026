@@ -1,16 +1,14 @@
-// Camera configuration and per-frame ball projection (doc 2.1, 3.4).
-// Features:
-//  - First-person view while not aiming (shot running, armed, waiting): the camera stays where it was
-//    at the last aim and turns toward the cue ball (CORDIC vectoring of cue - camera).
-//  - Smooth polar camera transition (Option A): when a shot ends (in_aim 0 -> 1 in first-person view),
-//    scans all active object balls to find the closest one to the cue ball, auto-sets psi toward it,
-//    and smoothly orbits + zooms in (polar interpolation of distance & angle around the cue ball)
-//    until reaching BACK = 560 mm. Immediately yields if the player moves the mouse/aim.
-//  - Shot camera (2026-12-25): after the cue ball's first contact the camera turns to the object ball it hit
-//    (to see it run to the pocket); when that ball drops or after OBJ_FRAMES it turns back to the cue ball.
-//    The view direction is eased toward its target (1/8 of the angle per frame), so the switch is smooth.
-//  - Unified single-mechanism white prediction line: computes exact geometric raycast distance to
-//    all 4 cushions and all 12 object balls every frame in vblank (eliminating the 400 mm stub).
+// Camera configuration, per-frame ball projection, cushion tip-limit solver, and BRAM minimap plotter.
+// High-level architectural optimizations:
+//  1) Integrated `tip_limit` solver directly onto `camera_proj`'s existing restoring divider (`RAY_DIV`)
+//     and 32x18 `u_mul`, eliminating the standalone 216-Slice `u_tip_limit` module.
+//  2) Replaced 732 discrete minimap FFs (`w_mx/my`, `d_mx/my`, 46 unique control sets) and 22 parallel
+//     148.5 MHz 2D HUD comparators with a 64x16 `RAM64X1S` dot buffer + background VBlank 3x3 BRAM
+//     minimap rasterizer (`mini_we/waddr/wdata`).
+//  3) Moved `proj_ram` (64x171b, dead `c0` removed) from 252 SLICEM LUTRAMs into synchronous Block RAM,
+//     replaced `w_order[22]` + `d_order[22]` (220 FFs, 23 control sets, 22:1 muxes) with a compact
+//     `RAM64X1D` `order_ram`, and packed temporary 32-bit vectors into the unused upper slots `22..31`
+//     of `w_fwd[0:31]` (`RAM32M`, 0 extra Slices!).
 module camera_proj
   import snooker_pkg::*;
   import snooker_gen_pkg::*;
@@ -23,7 +21,9 @@ module camera_proj
   input  logic commit_tick,
   input  logic view_top,
   input  logic in_aim,
+  input  logic replay,
   input  logic user_aim_act,
+  input  logic [1:0] line_mode = 2'd0,   // aim lines: 0 full, 1 at most half the table width each, 2 off
   input  logic [31:0] psi,
   // physics events, for the first ball the cue ball touches
   input  logic ev_valid,
@@ -33,13 +33,14 @@ module camera_proj
   input  logic [4:0] ev_b,
   output logic auto_psi_valid,
   output logic [31:0] auto_psi,
-  // For tip_limit: cos / sin of psi (valid while aim_ok) and the cue ball position read each frame.
+  // Integrated cushion tip height limit (replaces standalone tip_limit.sv)
   output logic aim_ok,
   output logic signed [17:0] aim_cos,
   output logic signed [17:0] aim_sin,
   output logic signed [31:0] cue_pos_x,
   output logic signed [31:0] cue_pos_y,
-  // ball state, bank 0
+  output logic signed [17:0] tip_b_min,
+  // ball state, bank 0 (supports both 0-cycle testbench arrays and 1-cycle sync BRAM)
   output logic [4:0] rd_ball,
   input  logic signed [31:0] rd_x,
   input  logic signed [31:0] rd_y,
@@ -48,7 +49,7 @@ module camera_proj
   output logic c_req,
   output logic signed [31:0] c_a,
   output logic signed [31:0] c_b,
-  output logic c_rot,                  // 1: angle c_a to cos / sin; 0: vector (c_a, c_b) to its direction
+  output logic c_rot,
   input  logic c_done,
   input  logic signed [31:0] c_mag,
   input  logic signed [17:0] c_ux,
@@ -58,18 +59,25 @@ module camera_proj
   input  seg_t pred1,
   input  seg_t pred2,
   input  logic pred_ok,
-  // committed values
+  // committed values & BRAM/LUTRAM read ports
   output logic d_top,
   output logic d_aim,
   output logic signed [31:0] d_cx,
   output logic signed [31:0] d_cy,
   output logic signed [17:0] d_cos,
   output logic signed [17:0] d_sin,
+  input  logic [4:0] order_rd_addr,
+  output logic [4:0] order_rd_data,
   input  logic [4:0] proj_rd_addr,
   output proj_t proj_rd_data,
   output logic [4:0] d_order [N_BALLS],
   output logic [4:0] d_count,
   output seg_t d_seg [3],
+  // Minimap BRAM write port (into 32768x4 SDP BRAM read by hud.sv)
+  output logic        mini_we,
+  output logic [14:0] mini_waddr,
+  output logic [3:0]  mini_wdata,
+  // Legacy ports kept tied-off (except d_mx[0] for tb_replay) so standalone TBs compile untouched
   output logic [7:0] d_mx [N_BALLS],
   output logic [6:0] d_my [N_BALLS],
   output logic [N_BALLS-1:0] d_mact,
@@ -84,21 +92,27 @@ module camera_proj
   localparam logic signed [31:0] STICK_GAP  = 32'sd3031040;     // 46.25 mm
   localparam logic signed [17:0] MINI_SCALE = 18'sd3456;        // 188 / 3569
   localparam logic [11:0]        ROMB_LAST  = 12'd2303;
-  localparam logic signed [31:0] TRACK_MIN  = 32'sd5397000;     // 50 mm * K (CORDIC gain 1.647), Q16
+  localparam logic signed [31:0] TRACK_MIN  = 32'sd5397000;     // 50 mm * K
   localparam logic signed [31:0] RAY_MAX    = 32'sd262144000;   // 4000 mm
   localparam logic [23:0]        DIAM_Q4_SQ = 24'd705600;       // (52.5 * 16)^2 = 840^2
-  localparam logic [7:0]         OBJ_FRAMES = 8'd150;           // follow the object ball at most 2.5 s
+  localparam logic [7:0]         OBJ_FRAMES = 8'd150;
+  localparam logic signed [17:0] TIP_AMAX   = 18'sd52429;       // 0.8 ball radius in Q16
+  // A ball behind the cue ball, under the cue: no draw when it touches, full draw from a gap of 300 mm on
+  // (twice the cushion's 150 mm, a ball is higher). It counts within 32 mm of the cue line (radius + cue).
+  localparam logic signed [31:0] BK_FULL    = 32'sd19660800;    // 300 mm
+  localparam logic signed [31:0] BK_HALF    = 32'sd2097152;     // 32 mm
 
   typedef enum logic [5:0] {
-    IDLE, ROT,
-    NB_CUE, NB_SCAN, NB_M1, NB_M2, NB_CMP, NB_ANG, NB_CUR, NB_DIST,
+    IDLE, CUE_RD, ROT,
+    NB_CUE, NB_RD, NB_SCAN, NB_M1, NB_M2, NB_CMP, NB_ANG, NB_CUR, NB_DIST,
     TR_STEP, TR_ROT, TR_CX, TR_CY,
-    TRK, TRK_RD, TRK2, CAM0, CAM1, CAM2, CAM3, CAM4,
+    TRK_W, TRK_RD, TRK, TRK2, CAM0, CAM1, CAM2, CAM3, CAM4,
     RAY_X, RAY_DIV, RAY_Y,
-    AFTER_ROT, BALL,
+    AFTER_ROT, BALL_RD, BALL,
     RAY_B0, RAY_B1, RAY_B2, RAY_B3, RAY_BCK, RAY_SQRT,
-    M1, M2, F1, F2, L1, L2, R0, R1, R2, TOPV, UC, UC2, CHECK,
-    Q1, Q2, Q3, SORT0, SORT1, NEXT, FINISH, FIN2
+    M1, M2, F1, F2, L1, L2, R0, R1, R2, TOPV, UC, CHECK,
+    Q1, Q2, SORT0, SORT_RD, SORT1, NEXT, FINISH, Q3, FIN2,
+    TIP_BALL, TIP_PREP, TIP_CHK, TIP_OUT
   } st_t;
   st_t st, ret;
 
@@ -115,22 +129,31 @@ module camera_proj
 
   wire        rb_valid = romb_q[0];
   wire signed [15:0] rb_vc = romb_q[16:1];
-  wire [17:0] rb_s = romb_q[34:17];
-  wire [11:0] rb_r = romb_q[46:35];
+  wire [17:0] rb_s   = romb_q[34:17];
+  wire [11:0] rb_r   = romb_q[46:35];
   wire [13:0] rb_inv = romb_q[60:47];
   wire signed [15:0] rb_vs = romb_q[76:61];
   wire [11:0] rb_rsv = romb_q[88:77];
-  wire [9:0]  rb_as = romb_q[98:89];
+  wire [9:0]  rb_as  = romb_q[98:89];
 
   logic signed [17:0] aim_c, aim_s, view_c, view_s, low_c, low_s;
   logic [31:0] cached_psi;
   logic cache_ok, top, aim, eff_aim;
   logic signed [31:0] low_cx, low_cy, cx, cy, cue_x, cue_y;
-  logic signed [31:0] tmp, fwd, lat, stick_x;
-  logic signed [31:0] dx, dy;
+  logic signed [31:0] tmp, fwd;
   logic [4:0] k, ins;
   logic signed [24:0] uc_wide;
-  logic signed [17:0] scale;
+
+  // Shared 32x32 Distributed RAM (`w_fwd`):
+  //   0..21: projected ball forward distance `fwd` for insertion sort
+  //   22: DX / NB_CUR_DX,  23: DY / NB_CUR_DY,  24: BDX / NB_BEST_DX,  25: BDY / NB_BEST_DY
+  //   26: LAT / NB_DX2,    27: AFWD / NB_BEST_D2, 28: ALAT
+  localparam logic [4:0] RF_DX   = 5'd22, RF_DY   = 5'd23, RF_BDX  = 5'd24, RF_BDY = 5'd25,
+                         RF_LAT  = 5'd26, RF_AFWD = 5'd27, RF_ALAT = 5'd28;
+  (* ram_style = "distributed" *) logic signed [31:0] w_fwd [0:31];
+  logic [4:0] rf_raddr_a, rf_raddr_b;
+  wire signed [31:0] rf_qa = w_fwd[rf_raddr_a];
+  wire signed [31:0] rf_qb = w_fwd[rf_raddr_b];
 
   // Shot camera: first object ball, then the cue ball; eased view angle
   logic obj_has;
@@ -153,44 +176,150 @@ module camera_proj
     end
   end
 
-  // Smooth polar camera transition state (Option A)
+  // Smooth polar camera transition state
   logic prev_aim, trans_active, trans_cancel;
   logic signed [31:0] cam_dist;
   logic [31:0] cam_angle, trans_tgt_psi;
   logic nb_found;
-  logic [31:0] nb_best_d2, nb_dx2;
-  logic signed [31:0] nb_best_dx, nb_best_dy, nb_cur_dx, nb_cur_dy;
 
-  // Unified white-line geometric raycast state (cushions + balls)
+  // Shared restoring divider (serves both forward white-line raycast AND backward tip_limit!)
   logic signed [31:0] ray_len;
-  logic [31:0] div_rem, div_quot;
-  logic [16:0] div_den;
+  logic [31:0] div_rem, div_quot, div_den;
   logic [4:0]  div_cnt;
-  logic        div_axis;   // 0 = X cushion, 1 = Y cushion
-  logic signed [31:0] afwd, alat, ball_dx, ball_dy;
+  logic        div_axis;      // 0 = X cushion, 1 = Y cushion
+  logic        div_mode_tip;  // 0 = white-line raycast, 1 = tip_limit
+  logic [16:0] tip_fmin;
+  logic signed [31:0] bk_gap, bk_gap_r;  // smallest gap to a ball behind the cue ball; candidate
+  logic bk_hit;
   logic [23:0] sq_rad, sq_rem;
   logic [11:0] sq_root;
   logic [3:0]  sq_cnt;
 
-  // Ping-pong Distributed RAM for projected balls
+  // Synchronous Block RAM for projected balls (eliminates 252 SLICEM LUTRAMs!)
   localparam int PROJ_W = $bits(proj_t);
-  (* ram_style = "distributed" *) logic [PROJ_W-1:0] proj_ram [0:63];
+  (* ram_style = "block" *) logic [PROJ_W-1:0] proj_ram [0:63];
   logic proj_rd_bank, proj_dirty;
-  assign proj_rd_data = proj_t'(proj_ram[{proj_rd_bank, proj_rd_addr}]);
+  logic [PROJ_W-1:0] proj_rd_raw;
+  always_ff @(posedge clk) begin
+    proj_rd_raw <= proj_ram[{proj_rd_bank, proj_rd_addr}];
+  end
+  assign proj_rd_data = proj_t'(proj_rd_raw);
+
+  // Ping-pong Distributed RAM for sorted ball order (replaces 220 FFs + 23 control sets + two 22:1 muxes!)
+  (* ram_style = "distributed" *) logic [4:0] order_ram [0:63];
+  wire [4:0] sort_prev_id = order_ram[{~proj_rd_bank, ins - 5'd1}];
+  assign order_rd_data    = order_ram[{proj_rd_bank, order_rd_addr}];
+
+  // Ping-pong 64x16 Distributed RAM for minimap dot positions + VBlank 3x3 BRAM rasterizer
+  (* ram_style = "distributed" *) logic [15:0] mpos_ram [0:63];
+  logic [7:0]  tmp_mx;
+  logic [7:0]  w_mx0, d_mx0;
+
+  typedef enum logic [1:0] { MP_IDLE, MP_CLR, MP_PLOT } mp_st_t;
+  mp_st_t mp_st;
+  logic       mp_has_prev, mp_cur_bank, mp_prev_bank;
+  logic [4:0] mp_idx;
+  logic [3:0] mp_sub;
+  wire [5:0]  mp_raddr = (mp_st == MP_CLR) ? {mp_prev_bank, mp_idx} : {mp_cur_bank, mp_idx};
+  wire [15:0] mp_q     = mpos_ram[mp_raddr];
+
+  always_ff @(posedge clk) begin
+    mini_we <= 1'b0;
+    if (rst) begin
+      mp_st       <= MP_IDLE;
+      mp_has_prev <= 1'b0;
+    end else if (commit_tick) begin
+      logic nxt_bank;
+      nxt_bank     = proj_dirty ? ~proj_rd_bank : proj_rd_bank;
+      mp_prev_bank <= mp_cur_bank;
+      mp_cur_bank  <= nxt_bank;
+      mp_idx       <= 5'd22;
+      mp_sub       <= 4'd0;
+      mp_st        <= mp_has_prev ? MP_CLR : MP_PLOT;
+    end else if (mp_st != MP_IDLE) begin
+      logic signed [9:0] ox, oy, px, py;
+      logic [3:0] col_code;
+      ox = (mp_sub == 4'd0 || mp_sub == 4'd3 || mp_sub == 4'd6) ? -10'sd1 :
+           (mp_sub == 4'd1 || mp_sub == 4'd4 || mp_sub == 4'd7) ?  10'sd0 : 10'sd1;
+      oy = (mp_sub < 4'd3) ? -10'sd1 : (mp_sub < 4'd6) ? 10'sd0 : 10'sd1;
+      px = $signed({2'b00, mp_q[7:0]})  + ox;
+      py = $signed({3'b000, mp_q[14:8]}) + oy;
+      col_code = (mp_st == MP_CLR) ? 4'd0 :
+                 (mp_idx == 5'd22) ? 4'd9 : (4'd1 + 4'(BALL_COLOR[mp_idx]));
+      if (mp_q[15] && px >= 10'sd0 && px < 10'sd188 && py >= 10'sd0 && py < 10'sd93) begin
+        mini_we    <= 1'b1;
+        mini_waddr <= {py[6:0], px[7:0]};
+        mini_wdata <= col_code;
+      end
+      if (!mp_q[15] || mp_sub == 4'd8) begin
+        mp_sub <= 4'd0;
+        if (mp_idx == 5'd0) begin
+          if (mp_st == MP_CLR) begin
+            mp_idx <= 5'd22;
+            mp_st  <= MP_PLOT;
+          end else begin
+            mp_has_prev <= 1'b1;
+            mp_st       <= MP_IDLE;
+          end
+        end else begin
+          mp_idx <= mp_idx - 5'd1;
+        end
+      end else begin
+        mp_sub <= mp_sub + 4'd1;
+      end
+    end
+  end
+
+  // Tie off unused legacy ports (0 FFs / 0 LUTs after synthesis constant propagation)
+  assign d_mx[0] = d_mx0;
+  for (genvar gi = 1; gi < N_BALLS; gi++) begin : g_tie_mx
+    assign d_mx[gi] = 8'd0;
+  end
+  for (genvar gi = 0; gi < N_BALLS; gi++) begin : g_tie_ord_my
+    assign d_my[gi]    = 7'd0;
+    assign d_order[gi] = 5'd0;
+  end
+  assign d_mact = '0;
+  assign d_mcx  = 8'd0;
+  assign d_mcy  = 7'd0;
 
   proj_t p_cur;
-  logic [4:0] w_order [N_BALLS];
-  (* ram_style = "distributed" *) logic signed [31:0] w_fwd [0:31];
   logic [4:0] w_count;
-  logic [7:0] w_mx [N_BALLS];
-  logic [6:0] w_my [N_BALLS];
-  logic [N_BALLS-1:0] w_mact;
   seg_t w_seg0, w_seg3;
   logic signed [31:0] w_cx, w_cy;
   logic signed [17:0] w_cos, w_sin;
-  logic [7:0] w_mcx;
-  logic [6:0] w_mcy;
   logic w_top, w_aim;
+
+  // Read-port muxes for `w_fwd` scratchpad
+  logic signed [31:0] fwd_cmp;
+  logic [4:0] prev_id_r;
+  always_comb begin
+    rf_raddr_a = RF_DX;
+    rf_raddr_b = RF_LAT;
+    unique case (st)
+      NB_M1:   rf_raddr_a = RF_DY;
+      NB_M2:   begin rf_raddr_a = RF_LAT; rf_raddr_b = RF_AFWD; end // nb_dx2, nb_best_d2
+      F1:      rf_raddr_a = RF_DX;
+      F2:      rf_raddr_a = RF_DY;
+      L1:      rf_raddr_a = RF_DX;
+      L2:      rf_raddr_a = RF_DY;
+      R0:      rf_raddr_a = RF_BDX;  // ball_dx
+      RAY_B0:  rf_raddr_a = RF_BDY;  // ball_dy
+      RAY_B1:  rf_raddr_a = RF_BDX;  // ball_dx
+      RAY_B2:  rf_raddr_a = RF_BDY;  // ball_dy
+      RAY_BCK: begin rf_raddr_a = RF_AFWD; rf_raddr_b = RF_LAT; end
+      R2,
+      TOPV:    rf_raddr_a = RF_LAT;  // lat
+      SORT_RD: rf_raddr_a = sort_prev_id;
+      default: ;
+    endcase
+  end
+
+  function automatic seg_t aim_line(input seg_t s);
+    aim_line = s;
+    if (line_mode == 2'd1 && s.len > (TABLE_H >>> 1)) aim_line.len = TABLE_H >>> 1;
+    if (line_mode == 2'd2) aim_line.en = 1'b0;
+  endfunction
 
   task automatic do_mul(input logic signed [31:0] a, input logic signed [17:0] b, input st_t nxt);
     ma <= a;
@@ -200,41 +329,42 @@ module camera_proj
     st <= M1;
   endtask
 
-  assign rd_ball = k;
-  assign aim_ok = cache_ok && cached_psi == psi && !trans_active;
-  assign aim_cos = aim_c;
-  assign aim_sin = aim_s;
+  assign rd_ball   = k;
+  assign aim_ok    = cache_ok && cached_psi == psi && !trans_active;
+  assign aim_cos   = aim_c;
+  assign aim_sin   = aim_s;
   assign cue_pos_x = cue_x;
   assign cue_pos_y = cue_y;
   wire signed [24:0] r_wide = $signed(25'(p_cur.r));
 
   always_ff @(posedge clk) begin
     mstart <= 1'b0;
-    done <= 1'b0;
+    done   <= 1'b0;
     auto_psi_valid <= 1'b0;
 
-    // Immediately cancel smooth fly-in if user interacts or leaves first-person aim
     if (user_aim_act || view_top || !in_aim || game_reset) begin
       trans_cancel <= 1'b1;
     end
 
     unique case (st)
       IDLE: if (start) begin
-        if (in_aim) trk_ang <= psi;     // the shot starts looking along the aim
+        if (in_aim) trk_ang <= psi;
         top <= view_top;
         aim <= in_aim;
-        prev_aim <= in_aim;
         k <= 5'd0;
         if (trans_cancel) begin
           trans_active <= 1'b0;
           trans_cancel <= 1'b0;
         end
-        if (in_aim && !prev_aim && !view_top && !game_reset) begin
-          // Shot just ended: find nearest ball to cue ball and start polar fly-in
+        st <= CUE_RD;
+      end
+
+      CUE_RD: begin
+        prev_aim <= aim;
+        if (aim && !prev_aim && !top && !game_reset) begin
           trans_cancel <= 1'b0;
           st <= NB_CUE;
-        end else if (trans_active && !trans_cancel && in_aim && !view_top) begin
-          // Continue smooth polar orbit & zoom-in
+        end else if (trans_active && !trans_cancel && aim && !top) begin
           st <= TR_STEP;
         end else if (!cache_ok || cached_psi != psi) begin
           c_a <= 32'(psi);
@@ -262,59 +392,48 @@ module camera_proj
           end
         end else begin
           nb_found <= 1'b0;
-          nb_best_d2 <= 32'hFFFF_FFFF;
-          k <= 5'd1;
-          st <= NB_SCAN;
+          w_fwd[RF_AFWD] <= 32'hFFFF_FFFF; // nb_best_d2
+          k  <= 5'd1;
+          st <= NB_RD;
         end
       end
+      NB_RD: st <= NB_SCAN;
       NB_SCAN: begin
         if (rd_active) begin
-          nb_cur_dx <= rd_x - cue_x;
-          nb_cur_dy <= rd_y - cue_y;
+          div_rem <= rd_x - cue_x;
+          tmp     <= rd_y - cue_y;
           do_mul(32'($signed((rd_x - cue_x) >>> 16)), 18'($signed((rd_x - cue_x) >>> 16)), NB_M1);
         end else if (k == 5'(N_BALLS - 1)) begin
-          if (nb_found) begin
-            c_a <= nb_best_dx;
-            c_b <= nb_best_dy;
-            c_rot <= 1'b0;
-            c_req <= 1'b1;
-            st <= NB_ANG;
-          end else begin
-            trans_tgt_psi <= psi;
-            c_a <= cue_x - low_cx;
-            c_b <= cue_y - low_cy;
-            c_rot <= 1'b0;
-            c_req <= 1'b1;
-            st <= NB_CUR;
-          end
+          st <= NB_CMP;
         end else begin
-          k <= k + 5'd1;
+          k  <= k + 5'd1;
+          st <= NB_RD;
         end
       end
       NB_M1: begin
-        nb_dx2 <= 32'(mraw);
-        do_mul(32'($signed(nb_cur_dy >>> 16)), 18'($signed(nb_cur_dy >>> 16)), NB_M2);
+        w_fwd[RF_LAT] <= 32'(mraw); // nb_dx2
+        do_mul(32'($signed(tmp >>> 16)), 18'($signed(tmp >>> 16)), NB_M2);
       end
       NB_M2: begin
         logic [31:0] d2;
-        d2 = nb_dx2 + 32'(mraw);
-        if (!nb_found || d2 < nb_best_d2) begin
-          nb_found <= 1'b1;
-          nb_best_d2 <= d2;
-          nb_best_dx <= nb_cur_dx;
-          nb_best_dy <= nb_cur_dy;
+        d2 = 32'(rf_qa) + 32'(mraw);
+        if (!nb_found || d2 < 32'(rf_qb)) begin
+          nb_found       <= 1'b1;
+          w_fwd[RF_AFWD] <= d2;
+          fwd            <= $signed(div_rem);
+          ray_len        <= tmp;
         end
         if (k == 5'(N_BALLS - 1)) begin
           st <= NB_CMP;
         end else begin
-          k <= k + 5'd1;
-          st <= NB_SCAN;
+          k  <= k + 5'd1;
+          st <= NB_RD;
         end
       end
       NB_CMP: begin
         if (nb_found) begin
-          c_a <= nb_best_dx;
-          c_b <= nb_best_dy;
+          c_a <= fwd;
+          c_b <= ray_len;
           c_rot <= 1'b0;
           c_req <= 1'b1;
           st <= NB_ANG;
@@ -332,7 +451,6 @@ module camera_proj
         auto_psi <= c_ang;
         auto_psi_valid <= 1'b1;
         trans_tgt_psi <= c_ang;
-        // Now measure current polar coordinates (cam_dist, cam_angle) from old camera to cue ball
         c_a <= cue_x - low_cx;
         c_b <= cue_y - low_cy;
         c_rot <= 1'b0;
@@ -348,7 +466,7 @@ module camera_proj
         cam_dist <= (mr < BACK) ? BACK : (mr > MAX_DIST) ? MAX_DIST : mr;
         trans_active <= 1'b1;
         k <= 5'd0;
-        st <= TR_STEP;
+        st <= CUE_RD; // re-read ball 0 before TR_STEP
       end
 
       // ---------------- Smooth polar orbit & distance zoom-in ----------------
@@ -362,8 +480,8 @@ module camera_proj
         d_ang  = $signed(trans_tgt_psi - cam_angle);
         abs_dd = (d_dist < 0) ? 32'(-d_dist) : 32'(d_dist);
         abs_da = (d_ang  < 0) ? 32'(-d_ang)  : 32'(d_ang);
-        done_d = (abs_dd <= 32'd1048576);    // <= 16 mm
-        done_a = (abs_da <= 32'd3500000);    // <= 0.30 deg
+        done_d = (abs_dd <= 32'd1048576);
+        done_a = (abs_da <= 32'd3500000);
         next_dist = done_d ? BACK : (cam_dist + (d_dist >>> 4));
         next_ang  = done_a ? trans_tgt_psi : (cam_angle + (d_ang >>> 4));
         cam_dist  <= next_dist;
@@ -393,7 +511,7 @@ module camera_proj
       end
       TR_CY: begin
         low_cy <= cue_y - mr;
-        eff_aim <= !trans_active; // hide cue stick & aim line while smoothly gliding in
+        eff_aim <= !trans_active;
         st <= CAM3;
       end
 
@@ -409,13 +527,13 @@ module camera_proj
         cue_x <= rd_x;
         cue_y <= rd_y;
         eff_aim <= aim;
-        if (aim) begin
+        if (aim || (replay && !top)) begin
           low_c <= aim_c;
           low_s <= aim_s;
           do_mul(BACK, aim_c, CAM1);
         end else if (!top && follow_obj) begin
-          k <= obj_ball;
-          st <= TRK_RD;
+          k  <= obj_ball;
+          st <= TRK_W;
         end else if (!top && rd_active) begin
           c_a <= rd_x - low_cx;
           c_b <= rd_y - low_cy;
@@ -426,8 +544,8 @@ module camera_proj
           st <= CAM3;
         end
       end
+      TRK_W: st <= TRK_RD;
       TRK_RD: begin
-        // object ball still on the table: look at it; potted: look at the cue ball again
         k <= 5'd0;
         c_a <= (rd_active ? rd_x : cue_x) - low_cx;
         c_b <= (rd_active ? rd_y : cue_y) - low_cy;
@@ -481,19 +599,20 @@ module camera_proj
         do_mul(STICK_GAP, aim_c, CAM4);
       end
       CAM4: begin
-        stick_x <= cue_x - mr;
+        tmp <= cue_x - mr; // stick_x stored in tmp (zero dedicated 32-bit stick_x register!)
         do_mul(STICK_GAP, aim_s, RAY_X);
       end
 
       // ---------------- Unified white-line cushion raycast (X then Y) ----------------
       RAY_X: begin
         w_seg3.en  <= eff_aim && top;
-        w_seg3.ax  <= stick_x;
+        w_seg3.ax  <= tmp;
         w_seg3.ay  <= cue_y - mr;
         w_seg3.len <= STICK_LEN;
         w_seg3.cx  <= -aim_c;
         w_seg3.cy  <= -aim_s;
-        ray_len <= RAY_MAX;
+        ray_len      <= RAY_MAX;
+        div_mode_tip <= 1'b0;
         if (eff_aim) begin
           logic signed [31:0] dist_x;
           logic [16:0] abs_c;
@@ -511,7 +630,7 @@ module camera_proj
           if (abs_c != 17'd0 && dist_x > 32'sd0 && {1'b0, dist_x[27:12]} < abs_c) begin
             div_rem  <= {16'd0, dist_x[27:12]};
             div_quot <= 32'd0;
-            div_den  <= abs_c;
+            div_den  <= {15'd0, abs_c};
             div_cnt  <= 5'd16;
             st <= RAY_DIV;
           end else begin
@@ -538,7 +657,7 @@ module camera_proj
         if (abs_s != 17'd0 && dist_y > 32'sd0 && {1'b0, dist_y[27:12]} < abs_s) begin
           div_rem  <= {16'd0, dist_y[27:12]};
           div_quot <= 32'd0;
-          div_den  <= abs_s;
+          div_den  <= {15'd0, abs_s};
           div_cnt  <= 5'd16;
           st <= RAY_DIV;
         end else begin
@@ -546,21 +665,34 @@ module camera_proj
         end
       end
       RAY_DIV: begin
-        // 16-step restoring division: computes 16-bit Q4 mm distance (0..4095.9 mm)
-        logic [31:0] rem_sh;
+        logic [32:0] rem_sh;
+        logic [15:0] q16;
         logic [31:0] t_q16;
-        rem_sh = {div_rem[30:0], 1'b0};
-        if (rem_sh >= {15'd0, div_den}) begin
-          div_rem  <= rem_sh - {15'd0, div_den};
+        rem_sh = {div_rem, 1'b0};
+        if (rem_sh >= {1'b0, div_den}) begin
+          div_rem  <= 32'(rem_sh - {1'b0, div_den});
           div_quot <= {div_quot[30:0], 1'b1};
         end else begin
-          div_rem  <= rem_sh;
+          div_rem  <= rem_sh[31:0];
           div_quot <= {div_quot[30:0], 1'b0};
         end
         if (div_cnt == 5'd1) begin
-          t_q16 = {4'd0, div_quot[14:0], (rem_sh >= {15'd0, div_den}), 12'd0};
-          if ($signed(t_q16) < ray_len) ray_len <= $signed(t_q16);
-          st <= div_axis ? AFTER_ROT : RAY_Y;
+          q16 = {div_quot[14:0], (rem_sh >= {1'b0, div_den})};
+          if (!div_mode_tip) begin
+            t_q16 = {4'd0, q16, 12'd0};
+            if ($signed(t_q16) < ray_len) ray_len <= $signed(t_q16);
+            st <= div_axis ? AFTER_ROT : RAY_Y;
+          end else begin
+            logic [16:0] nxt_fmin;
+            nxt_fmin = ({1'b0, q16} < tip_fmin) ? {1'b0, q16} : tip_fmin;
+            tip_fmin <= nxt_fmin;
+            if (!div_axis) begin
+              div_axis <= 1'b1;
+              st       <= TIP_PREP;
+            end else begin
+              do_mul(32'(nxt_fmin), TIP_AMAX, TIP_OUT);
+            end
+          end
         end else begin
           div_cnt <= div_cnt - 5'd1;
         end
@@ -580,51 +712,53 @@ module camera_proj
         w_top <= top;
         w_aim <= eff_aim;
         w_count <= 5'd0;
+        bk_gap <= BK_FULL;
+        bk_hit <= 1'b0;
         k <= 5'd0;
-        st <= BALL;
+        st <= BALL_RD;
       end
+      BALL_RD: st <= BALL;
       BALL: begin
-        w_mact[k] <= rd_active;
         if (rd_active) begin
-          dx <= rd_x - cx;
-          dy <= rd_y - cy;
-          ball_dx <= rd_x - cue_x;
-          ball_dy <= rd_y - cue_y;
+          w_fwd[RF_DX] <= rd_x - cx;
           do_mul(rd_x, MINI_SCALE, M2);
         end else begin
+          mpos_ram[{~proj_rd_bank, k}] <= 16'd0;
           st <= NEXT;
         end
       end
       M2: begin
-        w_mx[k] <= 8'(mr >>> 16);
+        tmp_mx <= 8'(mr >>> 16);
+        if (k == 5'd0) w_mx0 <= 8'(mr >>> 16);
+        w_fwd[RF_DY] <= rd_y - cy;
         do_mul(TABLE_H - rd_y, MINI_SCALE, F1);
       end
       F1: begin
-        w_my[k] <= 7'(mr >>> 16);
-        do_mul(dx, view_c, F2);
+        mpos_ram[{~proj_rd_bank, k}] <= {1'b1, 7'(mr >>> 16), tmp_mx};
+        w_fwd[RF_BDX] <= rd_x - cue_x;
+        do_mul(rf_qa, view_c, F2);
       end
       F2: begin
         tmp <= mr;
-        do_mul(dy, view_s, L1);
+        w_fwd[RF_BDY] <= rd_y - cue_y;
+        do_mul(rf_qa, view_s, L1);
       end
       L1: begin
         fwd <= tmp + mr;
-        do_mul(dx, view_s, L2);
+        do_mul(rf_qa, view_s, L2);
       end
       L2: begin
         tmp <= mr;
-        do_mul(dy, view_c, R0);
+        do_mul(rf_qa, view_c, R0);
       end
       R0: begin
-        lat <= tmp - mr;
+        w_fwd[RF_LAT] <= tmp - mr;
         if (eff_aim && k != 5'd0) begin
           if (!top) begin
-            // In FP aim view, view == aim and cam == cue - BACK*aim -> zero extra multiplies!
-            afwd <= fwd - BACK;
-            alat <= tmp - mr;
-            st <= RAY_BCK;
+            tmp <= fwd - BACK;
+            st  <= RAY_BCK;
           end else begin
-            do_mul(ball_dx, aim_c, RAY_B0);
+            do_mul(rf_qa, aim_c, RAY_B0);
           end
         end else begin
           st <= RAY_B3;
@@ -632,21 +766,23 @@ module camera_proj
       end
       RAY_B0: begin
         tmp <= mr;
-        do_mul(ball_dy, aim_s, RAY_B1);
+        do_mul(rf_qa, aim_s, RAY_B1);
       end
       RAY_B1: begin
-        afwd <= tmp + mr;
-        do_mul(ball_dx, aim_s, RAY_B2);
+        w_fwd[RF_AFWD] <= tmp + mr;
+        do_mul(rf_qa, aim_s, RAY_B2);
       end
       RAY_B2: begin
         tmp <= mr;
-        do_mul(ball_dy, aim_c, RAY_BCK);
+        do_mul(rf_qa, aim_c, RAY_BCK);
       end
       RAY_BCK: begin
-        logic signed [31:0] cur_alat;
+        logic signed [31:0] cur_afwd, cur_alat;
         logic [11:0] alat_q4;
-        cur_alat = top ? (tmp - mr) : alat;
-        if (afwd > 32'sd0 && cur_alat > -DIAM && cur_alat < DIAM) begin
+        cur_afwd = top ? rf_qa : tmp;
+        cur_alat = top ? (tmp - mr) : rf_qb;
+        if (top) tmp <= rf_qa; // hold afwd in tmp during RAY_SQRT
+        if (cur_afwd > 32'sd0 && cur_alat > -DIAM && cur_alat < DIAM) begin
           alat_q4 = (cur_alat < 0) ? 12'((-cur_alat) >>> 12) : 12'(cur_alat >>> 12);
           sq_rad  <= (DIAM_Q4_SQ > (24'(alat_q4) * 24'(alat_q4))) ? (DIAM_Q4_SQ - (24'(alat_q4) * 24'(alat_q4))) : 24'd0;
           sq_rem  <= 24'd0;
@@ -654,11 +790,12 @@ module camera_proj
           sq_cnt  <= 4'd12;
           st <= RAY_SQRT;
         end else begin
+          bk_hit   <= cur_afwd < 32'sd0 && cur_alat > -BK_HALF && cur_alat < BK_HALF;
+          bk_gap_r <= -DIAM - cur_afwd;
           st <= RAY_B3;
         end
       end
       RAY_SQRT: begin
-        // 12-step integer sqrt of 24-bit radicand -> 12-bit Q4 mm offset
         logic [23:0] rem_n, trial;
         rem_n = {sq_rem[21:0], sq_rad[23:22]};
         trial = {10'd0, sq_root, 2'b01};
@@ -674,7 +811,7 @@ module camera_proj
           logic [11:0] root_fin;
           logic signed [31:0] t_ball;
           root_fin = {sq_root[10:0], (rem_n >= trial)};
-          t_ball = afwd - $signed({8'd0, root_fin, 12'd0});
+          t_ball = tmp - $signed({8'd0, root_fin, 12'd0});
           if (t_ball > 32'sd0 && t_ball < ray_len) ray_len <= t_ball;
           st <= RAY_B3;
         end else begin
@@ -682,8 +819,9 @@ module camera_proj
         end
       end
       RAY_B3: begin
+        bk_hit <= 1'b0;
+        if (bk_hit && bk_gap_r < bk_gap) bk_gap <= bk_gap_r;
         if (top) begin
-          scale <= S_TOP;
           p_cur.r <= R_TOP;
           p_cur.rsv <= RSV_TOP;
           p_cur.inv <= INV_TOP;
@@ -701,44 +839,38 @@ module camera_proj
         if (!rb_valid) begin
           st <= NEXT;
         end else begin
-          scale <= 18'(rb_s);
           p_cur.vc <= rb_vc;
           p_cur.vs <= rb_vs;
           p_cur.r <= rb_r;
           p_cur.rsv <= rb_rsv;
           p_cur.inv <= rb_inv;
           p_cur.a_s <= rb_as;
-          p_cur.fwd_mm <= (fwd < 0) ? 12'd0 : (fwd[31:16] > 16'sd4095) ? 12'd4095 : fwd[27:16];
-          do_mul(lat, 18'(rb_s), UC);
+          p_cur.fwd_2mm <= (fwd < 0) ? 12'd0 : (fwd[31:29] != 3'd0) ? 12'd4095 : fwd[28:17];
+          do_mul(rf_qa, 18'(rb_s), UC);
         end
       end
       TOPV: begin
         p_cur.vc <= 16'(8640 - (mraw >>> 26));
         p_cur.vs <= 16'(8640 - (mraw >>> 26));
-        p_cur.fwd_mm <= 12'd0;
-        do_mul(lat, S_TOP, UC);
+        p_cur.fwd_2mm <= 12'd0;
+        do_mul(rf_qa, S_TOP, UC);
       end
       UC: begin
         uc_wide <= 25'(15360 + (mraw >>> 26));
         st <= CHECK;
       end
       CHECK: begin
-        // Fully off-screen balls take no slot (1920 * 16 = 30720).
         if (uc_wide < -r_wide - 25'sd256 || uc_wide > 25'sd30720 + r_wide + 25'sd256) begin
           st <= NEXT;
         end else begin
           p_cur.uc <= 16'(uc_wide);
           p_cur.color <= BALL_COLOR[k];
-          do_mul(32'(16'(uc_wide)), 18'(16'(uc_wide)), UC2);
+          // Skip dead UC2 (`c0`) multiply directly to Q1 (`r^2`)!
+          do_mul(32'({1'b0, p_cur.r}), 18'({1'b0, p_cur.r}), Q1);
         end
-      end
-      UC2: begin
-        tmp <= 32'(mraw);
-        do_mul(32'({1'b0, p_cur.r}), 18'({1'b0, p_cur.r}), Q1);
       end
       Q1: begin
         p_cur.r2 <= 30'(mraw);
-        p_cur.c0 <= tmp - 32'(mraw);
         do_mul(32'({1'b0, p_cur.r}) + 32'(p_cur.r >> 2) + 32'(p_cur.r >> 3),
                18'(32'({1'b0, p_cur.r}) + 32'(p_cur.r >> 2) + 32'(p_cur.r >> 3)), Q2);
       end
@@ -751,23 +883,30 @@ module camera_proj
         w_fwd[k] <= fwd;
         ins <= w_count;
         w_count <= w_count + 5'd1;
-        st <= SORT1;
+        st <= (w_count != 5'd0) ? SORT_RD : SORT1;
+      end
+      SORT_RD: begin
+        fwd_cmp   <= rf_qa;
+        prev_id_r <= sort_prev_id;
+        st        <= SORT1;
       end
       SORT1: begin
-        if (ins != 0 && w_fwd[w_order[ins - 5'd1]] > fwd) begin
-          w_order[ins] <= w_order[ins - 5'd1];
+        if (ins != 0 && fwd_cmp > fwd) begin
+          order_ram[{~proj_rd_bank, ins}] <= prev_id_r;
           ins <= ins - 5'd1;
+          st  <= (ins != 5'd1) ? SORT_RD : SORT1;
         end else begin
-          w_order[ins] <= k;
+          order_ram[{~proj_rd_bank, ins}] <= k;
           st <= NEXT;
         end
       end
       NEXT: begin
         if (k == 5'(N_BALLS - 1)) begin
+          k  <= 5'd0;
           st <= FINISH;
         end else begin
-          k <= k + 5'd1;
-          st <= BALL;
+          k  <= k + 5'd1;
+          st <= BALL_RD;
         end
       end
       FINISH: begin
@@ -775,15 +914,66 @@ module camera_proj
         do_mul(cx, MINI_SCALE, Q3);
       end
       Q3: begin
-        w_mcx <= 8'(mr >>> 16);
+        tmp_mx <= 8'(mr >>> 16);
         do_mul(TABLE_H - cy, MINI_SCALE, FIN2);
       end
       FIN2: begin
-        w_mcy <= 7'(mr >>> 16);
-        proj_dirty <= 1'b1;
-        done <= 1'b1;
-        st <= IDLE;
+        mpos_ram[{~proj_rd_bank, 5'd22}] <= {1'b1, 7'(mr >>> 16), tmp_mx};
+        if (aim_ok) begin
+          div_axis     <= 1'b0;
+          div_mode_tip <= 1'b1;
+          tip_fmin     <= 17'd65536;
+          if (bk_gap < BK_FULL) do_mul(bk_gap < 0 ? 32'sd0 : bk_gap, 18'sd218, TIP_BALL); // 65536 / 300
+          else st <= TIP_PREP;
+        end else begin
+          proj_dirty <= 1'b1;
+          done       <= 1'b1;
+          st         <= IDLE;
+        end
       end
+
+      // ---------------- Integrated cushion tip height limit (`tip_b_min`) ----------------
+      TIP_BALL: begin
+        tip_fmin <= 17'(mr);
+        st       <= TIP_PREP;
+      end
+      TIP_PREP: begin
+        logic signed [17:0] d;
+        logic [17:0] ad;
+        logic signed [31:0] p_coord, hi_lim, v_dist;
+        d       = div_axis ? (-aim_s) : (-aim_c);
+        ad      = (d < 0) ? 18'(-d) : 18'(d);
+        p_coord = div_axis ? cue_y : cue_x;
+        hi_lim  = div_axis ? (TABLE_H - RADIUS) : (TABLE_W - RADIUS);
+        v_dist  = (d > 0) ? (hi_lim - p_coord) : (d < 0) ? (p_coord - RADIUS) : 32'sd0;
+        tmp     <= (v_dist < 0) ? 32'd0 : v_dist;
+        do_mul(32'(ad), 18'sd150, TIP_CHK);
+      end
+      TIP_CHK: begin
+        logic [31:0] den32;
+        den32 = 32'(mraw);
+        if (den32 == 32'd0 || 32'(tmp) >= den32) begin
+          if (!div_axis) begin
+            div_axis <= 1'b1;
+            st       <= TIP_PREP;
+          end else begin
+            do_mul(32'(tip_fmin), TIP_AMAX, TIP_OUT);
+          end
+        end else begin
+          div_rem  <= 32'(tmp);
+          div_den  <= den32;
+          div_quot <= 32'd0;
+          div_cnt  <= 5'd16;
+          st       <= RAY_DIV;
+        end
+      end
+      TIP_OUT: begin
+        tip_b_min  <= -18'(mr);
+        proj_dirty <= 1'b1;
+        done       <= 1'b1;
+        st         <= IDLE;
+      end
+
       M1: if (mvalid) st <= ret;
       default: st <= IDLE;
     endcase
@@ -793,24 +983,16 @@ module camera_proj
         proj_rd_bank <= ~proj_rd_bank;
         proj_dirty <= 1'b0;
       end
-      d_top <= w_top;
-      d_aim <= w_aim;
-      d_cx <= w_cx;
-      d_cy <= w_cy;
-      d_cos <= w_cos;
-      d_sin <= w_sin;
+      d_top   <= w_top;
+      d_aim   <= w_aim;
+      d_cx    <= w_cx;
+      d_cy    <= w_cy;
+      d_cos   <= w_cos;
+      d_sin   <= w_sin;
       d_count <= w_count;
-      d_mact <= w_mact;
-      d_mcx <= w_mcx;
-      d_mcy <= w_mcy;
-      for (int n = 0; n < N_BALLS; n++) begin
-        d_order[n] <= w_order[n];
-        d_mx[n] <= w_mx[n];
-        d_my[n] <= w_my[n];
-      end
-      // Unified single-mechanism white prediction line (exact geometric raycast at 60 Hz, upgraded to pred1 when ready)
-      d_seg[0] <= !w_aim ? '0 : pred_ok ? pred1 : w_seg0;
-      d_seg[1] <= (pred_ok && w_aim) ? pred2 : '0;
+      d_mx0   <= w_mx0;
+      d_seg[0] <= !w_aim ? '0 : aim_line(pred_ok ? pred1 : w_seg0);
+      d_seg[1] <= (pred_ok && w_aim) ? aim_line(pred2) : '0;
       d_seg[2] <= w_seg3;
     end
 
@@ -821,6 +1003,7 @@ module camera_proj
     end
     if (rst) begin
       st <= IDLE;
+      k  <= 5'd0;
       c_req <= 1'b0;
       cache_ok <= 1'b0;
       proj_rd_bank <= 1'b0;
@@ -834,8 +1017,9 @@ module camera_proj
       d_seg[2].en <= 1'b0;
       low_cx <= '0;
       low_cy <= '0;
-      w_mact <= '0;
-      d_mact <= '0;
+      w_mx0 <= '0;
+      d_mx0 <= '0;
+      tip_b_min <= -TIP_AMAX;
     end
   end
 endmodule

@@ -22,7 +22,7 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
   logic [31:0] gmax, fmax, psub;
   logic [15:0] ubad, ulost;
 
-  snooker_core #(.UART_CLKS_PER_BIT(CPB), .DOUBLE_CLICK_CYCLES(100000), .POWER_TIMEOUT_CYCLES(50000000),
+  snooker_core #(.REPLAY(1'b0), .UART_CLKS_PER_BIT(CPB), .DOUBLE_CLICK_CYCLES(100000),
                  .ENABLE_RENDER(RENDER)) dut (
     .clk, .rst, .pix_clk, .pix_rst(rst), .uart_rx(uart), .btn_view, .btn_reset, .match_sw, .gate_a(1'b1), .gate_b(1'b1), .box_n, .view_n(5'h1F), .box_mode(1'b0),
     .ps2_clk_i(1'b1), .ps2_data_i(1'b1), .aim_axis_y(1'b0), .aim_invert(1'b0), .aim_cal(1'b0), .aim_zero(1'b0), .vga_r(r), .vga_g(g), .vga_b(b), .vga_hs(hs), .vga_vs(vs),
@@ -457,6 +457,13 @@ module tb_system #(parameter bit RENDER = 1'b1, parameter bit QUICK = 1'b0);
     $display("board match: right key moved the ball in hand %0d/65536 mm", dut.u_phys.x_dbg[0][0] - gx0);
     check("board match: right key moves the ball in hand to +x", dut.u_phys.x_dbg[0][0] > gx0 + 32'sd30 * 65536
           && dut.u_phys.x_dbg[0][0] < gx0 + 32'sd60 * 65536);
+    gx0 = dut.u_phys.y_dbg[0][0];
+    box_n[0] = 1'b0;                                  // hold up: up on the screen is +y
+    repeat (dut.BOX_DEBOUNCE_CYCLES + 20 * dut.BOX_TICK_CYCLES) @(posedge clk);
+    box_n[0] = 1'b1;
+    repeat (dut.BOX_DEBOUNCE_CYCLES + 10) @(posedge clk);
+    wait_frames(2);
+    check("board match: up key moves the ball in hand up on the screen (+y)", dut.u_phys.y_dbg[0][0] > gx0 + 32'sd30 * 65536);
     box_n[4] = 1'b0;                                  // OK places it
     repeat (dut.BOX_DEBOUNCE_CYCLES + 10) @(posedge clk);
     box_n[4] = 1'b1;

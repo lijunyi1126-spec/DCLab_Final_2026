@@ -42,7 +42,7 @@ module tb_physics;
   cordic_arb #(.NC(1)) u_cor (.clk, .rst, .req(c_req), .rotate(c_rot), .a(a_in), .b(b_in),
                               .done(c_done), .mag(c_mag), .ux(c_ux), .uy(c_uy));
 
-  physics_core dut (
+  physics_core dut (.rd0_bank(1'b0), 
     .clk, .rst, .cmd_valid, .cmd, .cmd_bank, .shot, .respot_x(32'd0), .respot_y(32'd0), .params, .busy,
     .wr_en, .wr_bank, .wr_ball, .wr_field, .wr_data,
     .c_req, .c_rot, .c_a, .c_b, .c_done, .c_mag, .c_ux, .c_uy,

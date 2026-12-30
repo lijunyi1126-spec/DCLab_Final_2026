@@ -4,7 +4,7 @@
 //   LED1  gate B beam received (filtered)       LED9   UART lost a packet
 //   LED2  gates armed (both clear for 0.5 s)    LED10  aim_ovf: the turntable mouse overflowed (sticky)
 //                                               LED11  turntable PS/2 mouse enabled   LED12-13 off
-//   LED3  game is measuring power (after the left click, waits for the gates or Space)
+//   LED3  ready: a gate speed (or Space on the PC) fires a shot now
 //   LED4  gate run: A blocked, waiting for B
 //   LED5  the last shot used the gate speed     LED14  JA1 pin, raw (1 = beam received)
 //   LED6  aiming                                LED15  JA2 pin, raw
@@ -14,10 +14,10 @@
 //   7-segment, right four digits: the last gate speed in mm/s (9999 = 9.999 m/s or more)
 //
 // Cue-box page (box_page = SW0 on):
-//   LED0-4 as above   LED5 armed (measuring)   LED6 clutch held   LED7 view (1 = top)
+//   LED0-4 as above   LED5 ready to shoot   LED6 clutch held   LED7 view (1 = top)
 //   LED8-15 cue-box buttons, debounced, lit while held:
 //     8 up  9 down  10 left  11 right  12 OK  13 clutch  14 view  15 reset
-//   7-segment: state (AI = aim, Ar = armed, Sh = shot / balls moving), spin_x, spin_y in percent of
+//   7-segment: state (Ar = ready to shoot, AI = not ready, e.g. clutch held, Sh = shot / balls moving), spin_x, spin_y in percent of
 //     the ball radius (-80..80, right / up positive; blank instead of +), e.g. "Ar -40 25" = A r - 4 0 _ 2 5
 //
 // Aim calibration page (cal_page = SW4 on; takes priority over SW0 for the display, LEDs as the first page):

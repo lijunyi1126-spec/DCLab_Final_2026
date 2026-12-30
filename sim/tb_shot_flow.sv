@@ -1,7 +1,7 @@
 // Cue box shot flow, wired as in snooker_core / top_nexys (debounce, continuous spin_select, cue_controller,
 // shot_gate, shot_report), with short timing parameters:
-//   clutch freezes the aim and it resumes from the same value; the light gates are ignored in AIM;
-//   OK arms (aim and tip frozen), OK again cancels; gates in ARMED fire one shot with the latched values;
+//   clutch freezes the aim and it resumes from the same value; the gates are ignored while the clutch is held;
+//   OK does nothing in AIM (no confirm key); gates in AIM fire one shot with the current aim and tip;
 //   the UART line matches; back to AIM when the balls stop; RST returns to AIM from any state; view toggles.
 module tb_shot_flow;
   import snooker_pkg::*;
@@ -29,7 +29,7 @@ module tb_shot_flow;
   logic [31:0] g_ticks;
   logic measuring, in_aim;
   shot_gate #(.CLK_HZ(CLK_HZ), .DIST_UM(40_000), .TIMEOUT_MS(100), .REARM_MS(2)) u_gate (
-    .clk, .rst, .enable(measuring), .gate_a, .gate_b, .a_ok(g_aok), .b_ok(g_bok), .armed(g_armed),
+    .clk, .rst, .enable(measuring || (in_aim && !box_level[5])), .gate_a, .gate_b, .a_ok(g_aok), .b_ok(g_bok), .armed(g_armed),
     .running(g_run), .speed_valid(g_valid), .speed_mm_s(g_mm), .ticks(g_ticks)
   );
 
@@ -39,7 +39,7 @@ module tb_shot_flow;
   logic [31:0] psi;
   logic [15:0] aim_version, shot_mm_s;
   shot_t shot;
-  cue_controller #(.DOUBLE_CLICK_CYCLES(100), .POWER_TIMEOUT_CYCLES(10_000_000)) u_cue (
+  cue_controller #(.DOUBLE_CLICK_CYCLES(100)) u_cue (
     .clk, .rst, .mouse_valid, .dx, .dy(8'sd0), .buttons(8'd0), .power_valid(g_valid), .power_mm_s(g_mm),
     .game_moving, .game_reset, .hold(1'b0), .in_hand(1'b0), .aim_bump(1'b0),
     .box_mode, .box_engage(box_level[5]), .aim_valid(1'b0), .aim_delta(32'sd0), .aim_zero(1'b0), .aim_step_cw(1'b0), .aim_step_ccw(1'b0),
@@ -164,26 +164,19 @@ module tb_shot_flow;
           $sformatf("long hold stops at the 0.8 circle (%0d%%, %0d%%)", spin_x, spin_y));
     sx0 = spin_x; sy0 = spin_y;
 
-    // ---- the gates are ignored in AIM ----
+    // ---- the gates are ignored while the clutch is held ----
+    clutch(1);
     wait_gate_ready();
     ball(2000);
-    check(gate_hits == 0 && shots == 0 && in_aim, "AIM: a ball through the gates is ignored");
+    check(gate_hits == 0 && shots == 0 && in_aim, "clutch held: a ball through the gates is ignored");
+    clutch(0);
+    check(shots == 0 && in_aim, "clutch released afterwards: still no shot");
 
-    // ---- OK arms, OK again cancels ----
+    // ---- no confirm key ----
     tap(OK);
-    check(measuring && !in_aim, "OK: ARMED");
-    psi_l = psi;
-    mouse(30);
-    tap(UP, 50 * TK); tap(LT, 50 * TK);
-    check(psi == psi_l && spin_x == sx0 && spin_y == sy0, "ARMED: aim and tip locked");
-    tap(OK);
-    check(in_aim && !measuring, "OK again: cancelled back to AIM");
-
-    // ---- RST from ARMED ----
-    tap(OK);
-    check(measuring, "armed again");
+    check(in_aim && !measuring && spin_x == sx0 && spin_y == sy0, "OK in AIM does nothing");
     tap(RST);
-    check(in_aim && spin_x == 0 && spin_y == 0, "RST in ARMED: AIM, tip centred");
+    check(in_aim && spin_x == 0 && spin_y == 0, "RST: AIM, tip centred");
     tap(RST);
     check(in_aim, "RST in AIM: stays in AIM");
     check(psi == 0, "RST also clears the aim (game reset)");
@@ -195,15 +188,13 @@ module tb_shot_flow;
     sx1 = spin_x; sy1 = spin_y; ta = tip_a; tb2 = tip_b;
     tap(VIEW);
     check(view_top == 1, "view toggled to top");
-    tap(OK);
     psi_l = psi;
-    check(measuring, "armed for the shot");
-    clutch(1); mouse(40); clutch(0);               // turning the box with the clutch while armed
+    check(in_aim, "aiming, nothing confirmed");
     wait_gate_ready();
     ball(20_000);                                  // 40 mm in 20 ms = 2000 mm/s
-    check(gate_hits == 1 && shots == 1, "ARMED: one gate measurement, one shot");
-    check(shot.psi == psi_l, "shot carries the latched aim");
-    check(shot.a == ta && shot.b == tb2 && ta > 0, "shot carries the latched tip (left = positive a)");
+    check(gate_hits == 1 && shots == 1, "AIM: one gate measurement, one shot");
+    check(shot.psi == psi_l, "shot carries the current aim");
+    check(shot.a == ta && shot.b == tb2 && ta > 0, "shot carries the current tip (left = positive a)");
     check(shot_mm_s == g_mm && g_mm >= 16'd1999 && g_mm <= 16'd2001, $sformatf("speed %0d mm/s", g_mm));
     check(spin_x == 0 && spin_y == 0, "tip centred after the shot");
     game_moving = 1; wait_cycles(50);
